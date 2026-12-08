@@ -167,6 +167,11 @@ under (`nt8TradingHours`). Three stock ones must exist under
 
 These ship with NT8. If yours are named differently, step 5 will tell you.
 
+**Time zone.** NT8's own setting (**Tools → Options → General**) can be any
+zone: the AddOn reads it and converts every bar, drawing and order time to UTC.
+Tick fetches (`prefetch_ticks`) are the exception: the tick lake stores Eastern
+days, so a tick job refuses to start unless NT8 is set to US Eastern.
+
 ## 5. Verify the connection
 
 This is the real check, and it's the whole reason for the Output window. On
@@ -568,6 +573,7 @@ anything.
 | `[bridge] heartbeat timeout (30123ms) — closing socket` | 30s of silence from NT8. It'll reconnect on its own. |
 | `[McpBridge] [startup] WARNING: mapping target NOT FOUND in NT8: ...` | A Trading Hours template name doesn't match this install. Candle requests for it fail closed. See step 5. |
 | `NT8 has no TradingHours template named '...'` | Same root cause, hit at request time. |
+| `request_candles refused: NT8's time zone is "…" but the connected AddOn converts bar times as US Eastern` | The compiled AddOn predates time-zone support. Recompile as in step 4; bar requests stay refused until then. |
 | `Unsupported timeframe: 'x'. Supported raw TFs: …` | Only the raw TFs (`1s`, `5s`, `15s`, `1m`, `5m`, `15m`, `1d`) are fetched raw; 30m–8h are derived from 15m. The message lists the AddOn's own set — if it is missing `1m`, `1s` or `5s`, the AddOn predates them and needs a recompile. |
 | `NinjaTrader is not connected — start NT8 with the McpBridge addon, then retry.` | Prefetch with no bridge client. Work back through step 5. |
 | Tool list is missing tools after a rebuild | Stop the hub (`npm stop`) and reconnect the client — a running hub keeps serving the code it started with. |

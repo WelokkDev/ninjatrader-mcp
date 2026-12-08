@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import type { WebSocket } from "ws";
-import { capsError, PRE_CAPS_ADDON_CAPS } from "../caps.js";
-import { ConnectionManager } from "../connection.js";
+import { capsError, NT8_ZONE_CAP, PRE_CAPS_ADDON_CAPS, staleZoneError } from "../caps.js";
+import { BridgeRequestError, ConnectionManager } from "../connection.js";
 
 describe("capsError", () => {
   it("passes an op the AddOn advertises", () => {
@@ -63,5 +63,78 @@ describe("ConnectionManager.getCaps", () => {
     listeners.get("message")!(JSON.stringify({ v: 1, type: "hello", ntVersion: "NT8", instruments: [] }) as never);
     expect(cm.getCaps()).toBeNull();
     listeners.get("close")!(1000 as never, Buffer.from("") as never);
+  });
+});
+
+describe("staleZoneError", () => {
+  it("flags an Eastern-assuming AddOn on an NT8 set to another zone", () => {
+    const msg = staleZoneError(["connect_feed"], "Central Standard Time");
+    expect(msg).toContain("Central Standard Time");
+    expect(msg).toContain("recompile");
+    expect(staleZoneError(null, "Pacific Standard Time")).not.toBeNull();
+  });
+
+  it("does not take Sydney or Cancun for New York", () => {
+    expect(staleZoneError(null, "AUS Eastern Standard Time")).not.toBeNull();
+    expect(staleZoneError(null, "Eastern Standard Time (Mexico)")).not.toBeNull();
+  });
+
+  it("passes an AddOn that converts through NT8's zone, whatever the zone", () => {
+    expect(staleZoneError([NT8_ZONE_CAP], "Central Standard Time")).toBeNull();
+    expect(staleZoneError([NT8_ZONE_CAP], "Tokyo Standard Time")).toBeNull();
+  });
+
+  it("passes an old AddOn when NT8 runs in Eastern or the zone is unknown", () => {
+    expect(staleZoneError(null, "Eastern Standard Time")).toBeNull();
+    expect(staleZoneError(null, "US Eastern Standard Time")).toBeNull();
+    expect(staleZoneError(null, "unknown(local:Central Standard Time)")).toBeNull();
+    expect(staleZoneError(null, undefined)).toBeNull();
+  });
+});
+
+describe("ConnectionManager.request: bar times from an Eastern-assuming AddOn", () => {
+  function connect(hello: Record<string, unknown>) {
+    const listeners = new Map<string, (...args: never[]) => void>();
+    const sent: string[] = [];
+    const socket = {
+      on(event: string, cb: (...args: never[]) => void) { listeners.set(event, cb); },
+      send(data: string) { sent.push(data); },
+      close() {},
+    } as unknown as WebSocket;
+    const cm = new ConnectionManager();
+    cm.attach(socket);
+    listeners.get("message")!(
+      JSON.stringify({ v: 1, type: "hello", ntVersion: "NT8", instruments: [], ...hello }) as never,
+    );
+    const close = () => listeners.get("close")!(1000 as never, Buffer.from("") as never);
+    return { cm, sent, close };
+  }
+
+  it("refuses bar requests before they reach the wire, and lets the rest through", () => {
+    const { cm, sent, close } = connect({ caps: ["connect_feed"], timeZone: "Central Standard Time" });
+    for (const type of ["request_candles", "subscribe_bars"]) {
+      let err: unknown;
+      try {
+        void cm.request(type, {});
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(BridgeRequestError);
+      expect((err as BridgeRequestError).kind).toBe("refused");
+      expect((err as BridgeRequestError).wasSent).toBe(false);
+      expect((err as Error).message).toContain(`${type} refused`);
+    }
+    expect(sent).toHaveLength(0);
+
+    cm.request("get_positions", {}).catch(() => {});
+    expect(sent).toHaveLength(1);
+    close();
+  });
+
+  it("sends bar requests once the AddOn advertises the zone cap", () => {
+    const { cm, sent, close } = connect({ caps: [NT8_ZONE_CAP], timeZone: "Central Standard Time" });
+    cm.request("request_candles", {}).catch(() => {});
+    expect(sent).toHaveLength(1);
+    close();
   });
 });

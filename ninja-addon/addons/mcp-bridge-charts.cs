@@ -19,13 +19,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
 	public partial class McpBridge
 	{
-		// request_open_charts — enumerates every open chart window/tab via
-		// undocumented-but-staff-endorsed API (Globals.AllWindows, Chart,
-		// MainTabControl, ChartTab — forum 1055530/100732); may change between NT8
-		// builds, so every hop is null-guarded and failures degrade, never throw.
+		// The chart window/tab API used here is undocumented and may change between NT8 builds,
+		// so every hop is null-guarded and failures degrade, never throw.
 
-		// Per-request dispatcher budget. A window mid-close or with a hung UI
-		// thread is counted in skippedWindows rather than stalling the response.
+		// A window mid-close or with a hung UI thread lands in skippedWindows instead of stalling.
 		private const int OpenChartsBudgetMs = 3_000;
 
 		private void HandleRequestOpenCharts(IDictionary<string, object> obj)
@@ -36,7 +33,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				Log("request_open_charts missing id; dropping");
 				return;
 			}
-			// Leave the WS reader thread immediately; it owns no NT state.
 			Task.Run(async () =>
 			{
 				try { await BuildAndSendOpenChartsAsync(id); }
@@ -56,8 +52,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			{
 				foreach (var w in Globals.AllWindows)
 				{
-					// Type test, not caption match: captions are user-renameable
-					// and localized. Only the type test happens on this thread.
+					// Type test, not caption match: captions are user-renameable and localized.
 					var chart = w as NinjaTrader.Gui.Chart.Chart;
 					if (chart != null) chartWindows.Add(chart);
 				}
@@ -72,8 +67,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			foreach (var chart in chartWindows)
 				perWindow.Add(ReadChartWindowAsync(chart));
 
-			// NT8 spreads windows across multiple UI threads; wait on all
-			// dispatchers in parallel but never longer than the budget.
+			// NT8 spreads windows across several UI threads, so all are awaited in parallel.
 			await Task.WhenAny(Task.WhenAll(perWindow), Task.Delay(OpenChartsBudgetMs));
 
 			var charts  = new List<object>();
@@ -99,9 +93,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ (skipped > 0 ? " skippedWindows=" + skipped : ""));
 		}
 
-		// Everything below the type test runs on the window's own dispatcher
-		// (InvokeAsync, never Invoke — documented deadlock risk). Failures
-		// resolve to an empty tab list; they never throw across the boundary.
+		// Runs on the window's own dispatcher. InvokeAsync, never Invoke: documented deadlock risk.
 		private static Task<List<Dictionary<string, object>>> ReadChartWindowAsync(NinjaTrader.Gui.Chart.Chart chart)
 		{
 			var tcs = new TaskCompletionSource<List<Dictionary<string, object>>>();
@@ -112,16 +104,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 					var tabs = new List<Dictionary<string, object>>();
 					try
 					{
-						// Title is NT-composed "tab header + caption" — the
-						// human label. Caption is only the settable base name.
+						// Title, not Caption: Title is NT's "tab header + caption".
 						string title = null;
 						try { title = chart.Title; } catch { /* label only */ }
 
 						var tabControl = chart.MainTabControl;
 						if (tabControl != null)
 						{
-							// ActiveChartControl lags after tab switches
-							// (staff-confirmed); SelectedItem is current.
+							// ActiveChartControl lags after tab switches; SelectedItem is current.
 							var selected = tabControl.SelectedItem;
 							foreach (var item in tabControl.Items)
 							{
@@ -167,8 +157,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			Bars bars = null;
 			try
 			{
-				// Staff-shown route to the primary series; both hops can be
-				// null while the chart is still loading.
 				var chartBars = cc != null ? cc.PrimaryBars : null;
 				if (chartBars == null && cc != null && cc.BarsArray != null && cc.BarsArray.Count > 0)
 					chartBars = cc.BarsArray[0];
@@ -180,7 +168,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			try
 			{
 				inst = bars != null ? bars.Instrument : null;
-				// Fallback for tabs whose bars haven't loaded yet
 				if (inst == null) inst = chartTab.Instrument;
 			}
 			catch { /* tab mid-load */ }
@@ -223,11 +210,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			};
 		}
 
-		// request_drawings — read NT8 drawing objects (including hand-drawn ones)
-		// off every open chart. Works against the base DrawingTool type only
-		// (Tag/IsUserDrawn/Anchors), so it never compiles against concrete tools
-		// like RiskReward: the concrete type is reported as GetType().Name and
-		// Risk/Reward geometry is parsed from its ordered anchors [entry, stop, target].
+		// Compiles against the base DrawingTool type only, never concrete tools like RiskReward.
 
 		private const int DrawingsBudgetMs = 3_000;
 
@@ -254,7 +237,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 		private async Task BuildAndSendDrawingsAsync(string id, string symbolFilter, string toolTypeFilter, bool userDrawnOnly)
 		{
-			// Snapshot first: other threads open/close windows while we walk.
 			var chartWindows = new List<NinjaTrader.Gui.Chart.Chart>();
 			try
 			{
@@ -299,8 +281,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ (skipped > 0 ? " skippedWindows=" + skipped : ""));
 		}
 
-		// Read on the window's own dispatcher (InvokeAsync, never Invoke — deadlock
-		// risk); failures resolve to an empty list, never throwing across the boundary.
 		private static Task<List<Dictionary<string, object>>> ReadChartDrawingsAsync(
 			NinjaTrader.Gui.Chart.Chart chart, string symbolFilter, string toolTypeFilter, bool userDrawnOnly)
 		{
@@ -339,15 +319,13 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Window mid-close: its dispatcher is already shutting down.
 				Log("drawings dispatch failed: " + ex.Message);
 				tcs.TrySetResult(new List<Dictionary<string, object>>());
 			}
 			return tcs.Task;
 		}
 
-		// Read the drawing objects on one chart tab (on the window dispatcher).
-		// Symbol/timeframe come the same way as DescribeChartTab.
+		// Dispatcher-thread only.
 		private static void ReadTabDrawings(
 			string windowTitle,
 			NinjaTrader.Gui.Chart.ChartTab chartTab,
@@ -384,8 +362,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				&& !string.Equals(symbol, symbolFilter, StringComparison.OrdinalIgnoreCase))
 				return;
 
-			// Drawings live on panels, so walk ChartPanel.ChartObjects (NT8's own
-			// idiom). Snapshot first (reentrancy); the per-tag dedup collapses overlap.
+			// Snapshot first (reentrancy); the per-tag dedup below collapses overlap.
 			var snapshot = new List<object>();
 			try
 			{
@@ -422,7 +399,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 						{
 							if (a == null) continue;
 							var ad = new Dictionary<string, object> { { "price", a.Price } };
-							try { ad["ts"] = ExchangeTimeToUnixSeconds(a.Time); } catch { /* unconvertible */ }
+							try { ad["ts"] = NtTimeToUnixSeconds(a.Time); } catch { /* unconvertible */ }
 							anchors.Add(ad);
 							prices.Add(a.Price);
 						}
@@ -441,7 +418,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 						{ "anchors",     anchors },
 					};
 
-					// Best-effort text content (Text tool / labelled tools).
 					try
 					{
 						var textProp = dt.GetType().GetProperty("Text") ?? dt.GetType().GetProperty("DisplayText");
@@ -453,8 +429,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					}
 					catch { /* no text property */ }
 
-					// Risk/Reward geometry from the tool's ordered anchors
-					// [entry, stop (RiskAnchor), target (RewardAnchor)].
+					// Anchor order: entry, stop (RiskAnchor), target (RewardAnchor).
 					if (string.Equals(toolType, "RiskReward", StringComparison.Ordinal) && prices.Count >= 3)
 					{
 						double e = prices[0], stop = prices[1], target = prices[2];
@@ -487,9 +462,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Compact form matching the server's timeframe vocabulary
-		// (src/core/constants.ts); exotic types (Tick/Range/Volume) keep
-		// NT8's own display string.
+		// Matches the server's timeframe vocabulary in src/core/constants.ts.
 		private static string CompactTimeframe(BarsPeriod bp)
 		{
 			if (bp == null) return "";
@@ -505,16 +478,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// navigate_chart — programmatic Go To. Must scroll via the private
-		// ChartControl.ScrollToTime (moves the DURABLE anchor so the view survives
-		// the next live-bar re-render); the old LastSlotPainted path was a
-		// paint-time output NT re-derived, causing intermittent snap-back.
-
 		private const int NavigateChartBudgetMs = 3_000;
 
-		// Resolved once. (DateTime, bool) instance overload ships in
-		// NinjaTrader.Gui.dll but is undocumented; null if this build lacks it
-		// (handled per-call). Second arg = align the given time to the right edge.
+		// Undocumented private overload; null on NT8 builds that lack it.
+		// Second arg: align the given time to the right edge.
 		private static readonly System.Reflection.MethodInfo ScrollToTimeMethod =
 			typeof(NinjaTrader.Gui.Chart.ChartControl).GetMethod(
 				"ScrollToTime",
@@ -564,7 +531,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			DateTime? target = null;
 			if (ts.HasValue)
 			{
-				try { target = UnixSecondsToExchangeTime(ts.Value); }
+				try { target = UnixSecondsToNtTime(ts.Value); }
 				catch (Exception ex)
 				{
 					SendErrorResponse(id, "navigate_chart bad ts: " + ex.Message);
@@ -572,7 +539,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				}
 			}
 
-			// Snapshot first (open_charts pattern): only the type test runs here.
 			var chartWindows = new List<NinjaTrader.Gui.Chart.Chart>();
 			try
 			{
@@ -628,8 +594,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ (skipped > 0 ? " skippedWindows=" + skipped : ""));
 		}
 
-		// Dispatcher discipline of ReadChartWindowAsync: InvokeAsync only;
-		// failures resolve to an empty list, never a throw.
 		private static Task<List<Dictionary<string, object>>> NavigateChartWindowAsync(
 			NinjaTrader.Gui.Chart.Chart chart,
 			string wantSymbol,
@@ -699,7 +663,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Window mid-close: its dispatcher is already shutting down.
 				Log("navigate_chart dispatch failed: " + ex.Message);
 				tcs.TrySetResult(new List<Dictionary<string, object>>());
 			}
@@ -742,7 +705,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					return result;
 				}
 
-				// ---- zoom ----
 				double canvasWidth = cc.CanvasRight - cc.CanvasLeft;
 				if (canvasWidth <= 0) canvasWidth = cc.ActualWidth;
 				if (barsOnScreen.HasValue && barsOnScreen.Value > 0 && canvasWidth > 0)
@@ -760,7 +722,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					? canvasWidth / barDistance
 					: cc.SlotsPainted;
 
-				// ---- scroll ----
 				bool clamped = false;
 				if (target.HasValue)
 				{
@@ -771,13 +732,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 					if (effective > lastLoaded)  { effective = lastLoaded;  clamped = true; }
 					if (clamped)
 					{
-						result["firstLoadedTs"] = ExchangeTimeToUnixSeconds(firstLoaded);
-						result["lastLoadedTs"]  = ExchangeTimeToUnixSeconds(lastLoaded);
+						result["firstLoadedTs"] = NtTimeToUnixSeconds(firstLoaded);
+						result["lastLoadedTs"]  = NtTimeToUnixSeconds(lastLoaded);
 					}
 
-					// Scroll via private ScrollToTime for BOTH spacing types: it
-					// moves the durable anchor so the view holds across the next live
-					// bar (LastSlotPainted was a paint-time output that snapped back).
+					// ScrollToTime for both spacing types: it moves the durable anchor, so the view
+					// survives the next live bar; LastSlotPainted, a paint-time output, snaps back.
 					if (ScrollToTimeMethod == null)
 					{
 						result["error"] = "ScrollToTime not found in this NT8 build";
@@ -789,14 +749,13 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 				cc.InvalidateVisual();
 
-				// Achieved range from slot math — the *Painted properties only
-				// refresh on the next render pass.
+				// Slot math: the *Painted properties only refresh on the next render pass.
 				try
 				{
 					int lastSlotNow = cc.LastSlotPainted;
-					result["visibleFromTs"] = ExchangeTimeToUnixSeconds(
+					result["visibleFromTs"] = NtTimeToUnixSeconds(
 						cc.GetTimeBySlotIndex(Math.Max(0, lastSlotNow - slotsVisible)));
-					result["visibleToTs"]   = ExchangeTimeToUnixSeconds(
+					result["visibleToTs"]   = NtTimeToUnixSeconds(
 						cc.GetTimeBySlotIndex(lastSlotNow));
 				}
 				catch { /* range is informational */ }
@@ -811,22 +770,15 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return result;
 		}
 
-		// request_chart_indicators / request_indicator_values — read-only
-		// introspection of the indicators on open charts. Split by call frequency:
-		// discovery reflects over every indicator (rare); the value read locates ONE
-		// and serves a range of its plot series (frequent, lean). Adding or removing
-		// indicators is deliberately out of scope.
-		//
-		// Reads happen on the window's own Dispatcher; on x64 an aligned double read
-		// cannot tear, so the worst cross-thread outcome is a one-tick-stale value.
+		// On x64 aligned double reads cannot tear: a cross-thread read is at worst one tick stale.
 
 		private const int ChartIndicatorsBudgetMs = 4_000;
 		private const int IndicatorValuesBudgetMs = 4_000;
 
-		// Per-plot payload guard; mirrored by INDICATOR_VALUES_MAX_POINTS in the server.
+		// Per plot; mirrored by INDICATOR_VALUES_MAX_POINTS in the server.
 		private const int IndicatorValuesMaxPoints = 5_000;
 
-		// Runs ON the window's dispatcher; appends zero or more entries for one tab.
+		// Runs on the window's dispatcher.
 		private delegate void ChartTabReader(
 			string windowTitle,
 			NinjaTrader.Gui.Chart.ChartTab chartTab,
@@ -856,13 +808,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public int?   LastBars;
 		}
 
-		// Shared window walk for both indicator reads. Deliberately parallel to
-		// BuildAndSendOpenChartsAsync rather than a refactor of it: open_charts is a
-		// working path and its response must stay byte-identical.
 		private static async Task<ChartWalkResult> WalkChartTabsAsync(
 			int budgetMs, string logTag, ChartTabReader readTab)
 		{
-			// Snapshot first (open_charts pattern): only the type test runs here.
 			var chartWindows = new List<NinjaTrader.Gui.Chart.Chart>();
 			try
 			{
@@ -894,8 +842,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return result;
 		}
 
-		// Dispatcher discipline of ReadChartWindowAsync: InvokeAsync only; failures
-		// resolve to an empty list and never throw across the boundary.
 		private static Task<List<Dictionary<string, object>>> ReadChartWindowTabsAsync(
 			NinjaTrader.Gui.Chart.Chart chart, string logTag, ChartTabReader readTab)
 		{
@@ -924,14 +870,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Window mid-close: its dispatcher is already shutting down.
 				Log(logTag + " dispatch failed: " + ex.Message);
 				tcs.TrySetResult(new List<Dictionary<string, object>>());
 			}
 			return tcs.Task;
 		}
 
-		// Empty filter matches everything — the list_open_charts targeting vocabulary.
 		private static bool MatchesChartFilter(
 			string symbol, string timeframe, string symbolFilter, string timeframeFilter)
 		{
@@ -944,17 +888,13 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return true;
 		}
 
-		// Any NT8 hop can throw mid-load/mid-teardown; degrade to the fallback rather
-		// than lose the whole indicator.
 		private static T TryGet<T>(Func<T> read, T fallback)
 		{
 			try { return read(); } catch { return fallback; }
 		}
 
-		// Snapshot before reflecting: the reflection below is far too slow to hold an
-		// enumerator through. No lock — Indicators is mutated on this same dispatcher,
-		// so a lock buys nothing while risking an inversion against a background
-		// thread waiting on the dispatcher we hold. Our own renderer is skipped.
+		// Snapshot: callers' reflection is far too slow to hold an enumerator through. No lock:
+		// Indicators is mutated on this same dispatcher, and a lock would only risk an inversion.
 		private static List<NinjaTrader.Gui.NinjaScript.IndicatorRenderBase> SnapshotIndicators(
 			NinjaTrader.Gui.Chart.ChartControl cc)
 		{
@@ -1013,8 +953,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ (walk.Skipped > 0 ? " skippedWindows=" + walk.Skipped : ""));
 		}
 
-		// Dispatcher-thread only. Reuses DescribeChartTab so targeting matches
-		// list_open_charts exactly.
+		// Dispatcher-thread only. DescribeChartTab keeps targeting identical to list_open_charts.
 		private static void ReadTabIndicators(
 			string windowTitle,
 			NinjaTrader.Gui.Chart.ChartTab chartTab,
@@ -1079,12 +1018,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			};
 		}
 
-		// [Display] ∪ [NinjaScriptProperty] is the right ATTRIBUTE filter — a quarter
-		// of built-in params carry [Display] only (e.g. PriorDayOHLC.Show*) — but on
-		// its own it also admits the ten properties EVERY indicator inherits
-		// (Calculate, Panel, Displacement, IsVisible, Name, …), burying the one or two
-		// that identify it. So anything declared on a base type below is dropped;
-		// Displacement is promoted to a first-class field instead.
+		// Some built-in params carry [Display] only (PriorDayOHLC.Show*), but [Display] also admits
+		// what every indicator inherits, so properties declared on these base types are dropped.
 		private static readonly string[] NinjaScriptBaseTypeNames = new string[]
 		{
 			"NinjaTrader.NinjaScript.NinjaScript",
@@ -1104,8 +1039,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return false;
 		}
 
-		// Only types that land cleanly in the wire's string|number|boolean union;
-		// anything else (Brush, DateTime, Instrument, …) is dropped rather than risk a
+		// Only types that fit the wire's string|number|boolean union; anything else risks a
 		// payload the server's schema rejects wholesale.
 		private static bool IsWireScalar(Type pt)
 		{
@@ -1130,7 +1064,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			if (!hasDisplay && !isNsp) return false;
 
 			var pt = p.PropertyType;
-			// A plot output is a value, not configuration — tool 2 serves those.
 			if (typeof(NinjaTrader.NinjaScript.ISeries<double>).IsAssignableFrom(pt)) return false;
 			return IsWireScalar(pt);
 		}
@@ -1153,8 +1086,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{
 					if (!IsIndicatorParam(p)) continue;
 
-					// Non-generic form: no `using System.Reflection` here, so the
-					// GetCustomAttribute<T>() extension method isn't in scope.
+					// Non-generic: no `using System.Reflection` here for GetCustomAttribute<T>().
 					var dispAttrs = p.GetCustomAttributes(
 						typeof(System.ComponentModel.DataAnnotations.DisplayAttribute), false);
 					var disp = dispAttrs.Length > 0
@@ -1168,8 +1100,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					else if (pt.IsEnum) val = raw.ToString();
 					else                val = raw;
 
-					// JavaScriptSerializer emits bare NaN/Infinity — invalid JSON, which
-					// would make the server drop the whole response.
+					// JavaScriptSerializer emits bare NaN/Infinity, which is invalid JSON.
 					if (val is double && !IsFinite((double) val)) continue;
 					if (val is float  && !IsFinite((double)(float) val)) continue;
 
@@ -1183,7 +1114,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 							var localized = disp.GetName();
 							if (!string.IsNullOrEmpty(localized)) label = localized;
 						}
-						catch { /* unresolvable resource: fall back to the property name */ }
+						catch { /* unresolvable resource */ }
 					}
 
 					prms.Add(new Dictionary<string, object>
@@ -1203,7 +1134,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return !double.IsNaN(v) && !double.IsInfinity(v);
 		}
 
-		// Styling only; values come from request_indicator_values.
 		private static List<object> ReadIndicatorPlotStyles(
 			NinjaTrader.Gui.NinjaScript.IndicatorRenderBase ind)
 		{
@@ -1269,14 +1199,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return;
 			}
 			var symbol = q.SymbolFilter;
-			// No range at all means "the current value".
 			if (!q.LastBars.HasValue && !q.FromTs.HasValue && !q.ToTs.HasValue) q.LastBars = 1;
 
 			var walk = await WalkChartTabsAsync(IndicatorValuesBudgetMs, "indicator_values",
 				(title, tab, isActive, outList) => ReadTabIndicatorValues(title, tab, isActive, q, outList));
 
-			// First tab that actually held the indicator wins; the rest only record
-			// that the symbol matched, which is what found:false has to explain.
 			Dictionary<string, object> hit = null;
 			string reason = null;
 			foreach (var e in walk.Entries)
@@ -1295,8 +1222,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			};
 			if (hit != null)
 			{
-				// No per-tab key collides with the envelope — that is why the handle is
-				// `indicatorId` and not `id` — so a straight copy is safe.
+				// No per-tab key may collide with the envelope (hence `indicatorId`, not `id`).
 				foreach (var kv in hit) payload[kv.Key] = kv.Value;
 			}
 			else
@@ -1316,9 +1242,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ (hit != null ? " indicator=" + hit["indicatorId"] : ""));
 		}
 
-		// Dispatcher-thread only. One entry per MATCHING tab: found=true with values,
-		// or found=false so the caller learns the chart was there but the indicator
-		// was not.
+		// Dispatcher-thread only. Every matching tab adds an entry, even without the indicator.
 		private static void ReadTabIndicatorValues(
 			string windowTitle,
 			NinjaTrader.Gui.Chart.ChartTab chartTab,
@@ -1353,8 +1277,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			entry["matchCount"] = matchCount;
 			if (target == null) { outList.Add(entry); return; }
 
-			// Values index against the indicator's OWN primary series; the chart's is
-			// only a fallback for one not yet assigned.
+			// Index against the indicator's own Bars; the chart's are only a fallback.
 			Bars bars = TryGet(() => target.Bars, (Bars) null);
 			if (bars == null)
 			{
@@ -1382,12 +1305,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 			entry["barCount"]     = barCount;
 			try
 			{
-				entry["barsFrom"] = ExchangeTimeToUnixSeconds(bars.GetTime(0));
-				entry["barsTo"]   = ExchangeTimeToUnixSeconds(bars.GetTime(barCount - 1));
+				entry["barsFrom"] = NtTimeToUnixSeconds(bars.GetTime(0));
+				entry["barsTo"]   = NtTimeToUnixSeconds(bars.GetTime(barCount - 1));
 			}
 			catch { /* the loaded window is informational */ }
 
-			// Resolve the request to an absolute [lo, hi) bar-index window.
 			int lo = 0, hi = barCount;
 			if (q.LastBars.HasValue)
 			{
@@ -1398,9 +1320,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 				try
 				{
 					if (q.FromTs.HasValue)
-						lo = FirstBarAtOrAfter(bars, barCount, UnixSecondsToExchangeTime(q.FromTs.Value));
+						lo = FirstBarAtOrAfter(bars, barCount, UnixSecondsToNtTime(q.FromTs.Value));
 					if (q.ToTs.HasValue)
-						hi = FirstBarAfter(bars, barCount, UnixSecondsToExchangeTime(q.ToTs.Value));
+						hi = FirstBarAfter(bars, barCount, UnixSecondsToNtTime(q.ToTs.Value));
 				}
 				catch (Exception ex)
 				{
@@ -1411,9 +1333,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			if (lo < 0) lo = 0;
 			if (hi > barCount) hi = barCount;
 
-			// Payload guard, keeping the NEWEST points: an over-wide window is nearly
-			// always "recent history", and dropping the tail would hide exactly the
-			// values the caller is watching.
+			// Keep the newest points: an over-wide window is nearly always recent history.
 			bool truncated = false;
 			if (hi - lo > IndicatorValuesMaxPoints)
 			{
@@ -1421,8 +1341,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				truncated = true;
 			}
 
-			// Never throw past here: an unadded entry would make the builder report
-			// "no open chart matches", hiding the real cause.
+			// Never throw past here: a missing entry would be reported as "no open chart matches".
 			try
 			{
 				entry["plots"] = ReadPlotValues(target, bars, lo, hi, truncated);
@@ -1435,8 +1354,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			outList.Add(entry);
 		}
 
-		// Plots[] and Values[] are index-aligned but may differ in length, so the
-		// series array drives the iteration and the name is best-effort.
+		// Plots[] and Values[] are index-aligned but may differ in length; Values drives the loop.
 		private static List<object> ReadPlotValues(
 			NinjaTrader.Gui.NinjaScript.IndicatorRenderBase ind, Bars bars, int lo, int hi, bool truncated)
 		{
@@ -1469,12 +1387,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{
 						// Warm-up / retention wall — an unset point is not a zero.
 						if (!s.IsValidDataPointAt(k)) continue;
-						// ABSOLUTE index: the [] indexer is barsAgo, unusable from an
-						// external reader, and reading off the indicator itself
+						// Absolute index: the [] indexer is barsAgo, and reading off the indicator
 						// (ind.GetValueAt) is the attested cause of always-0 values.
 						double v = s.GetValueAt(k);
-						if (!IsFinite(v)) continue; // bare NaN would be invalid JSON
-						long ts = ExchangeTimeToUnixSeconds(bars.GetTime(k));
+						if (!IsFinite(v)) continue;
+						long ts = NtTimeToUnixSeconds(bars.GetTime(k));
 						if (availFrom == null) availFrom = ts;
 						availTo = ts;
 						points.Add(new Dictionary<string, object> { { "t", ts }, { "v", v } });
@@ -1501,7 +1418,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			q.SymbolFilter = GetString(obj, "symbol");
 			if (string.IsNullOrEmpty(q.SymbolFilter)) return request + " requires symbol";
 			q.TimeframeFilter = GetString(obj, "timeframe");
-			// indicatorId, not id: the envelope's id is the correlation uuid.
 			q.IndicatorId = GetInt(obj, "indicatorId");
 			var match = GetDict(obj, "match");
 			if (match != null)
@@ -1522,8 +1438,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					+ (string.IsNullOrEmpty(q.TimeframeFilter) ? "" : " timeframe=" + q.TimeframeFilter);
 		}
 
-		// id wins when present: a cheap int compare, no reflection. Otherwise the NT8
-		// type name — short ("SMA") or full — plus every param the caller pinned.
 		private static bool IndicatorMatches(
 			NinjaTrader.Gui.NinjaScript.IndicatorRenderBase ind, IndicatorSelector q)
 		{
@@ -1539,8 +1453,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			if (q.MatchParams == null || q.MatchParams.Count == 0) return true;
 			foreach (var kv in q.MatchParams)
 			{
-				// IgnoreCase can raise AmbiguousMatchException; TryGet turns that into
-				// "no match", the fail-closed answer.
+				// IgnoreCase can throw AmbiguousMatchException, which TryGet turns into no match.
 				var p = TryGet(() => t.GetProperty(kv.Key,
 					System.Reflection.BindingFlags.Public
 					| System.Reflection.BindingFlags.Instance
@@ -1554,9 +1467,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return true;
 		}
 
-		// The wire carries JSON scalars while the property may be int/double/enum/bool/
-		// string: compare numerically when both sides are numbers, else on invariant
-		// string form (which is what covers enums and bools).
 		private static bool ScalarEquals(object actual, object wanted)
 		{
 			if (actual == null || wanted == null) return actual == null && wanted == null;
@@ -1591,8 +1501,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return v.ToString();
 		}
 
-		// request_set_indicator_params. NT8 applies a changed setting only by rebuilding
-		// the indicator, as the Indicators dialog's Apply does, and has no API for that,
+		// NT8 applies a changed setting only by rebuilding the indicator and has no API for that,
 		// so the rebuild runs the chart's own reload command.
 
 		private const int SetIndicatorParamsBudgetMs = 4_000;
@@ -2014,8 +1923,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return tabs;
 		}
 
-		// Reloading restarts running strategies, so every tab is checked. checkRan false
-		// means the scan could not run.
+		// Reloading restarts running strategies, so every tab in the window is checked.
 		private static bool WindowHostsStrategy(
 			NinjaTrader.Gui.Chart.ChartControl cc, out bool checkRan)
 		{
@@ -2367,8 +2275,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return d == null ? null : d.Dispatcher;
 		}
 
-		// InvokeAsync, never Invoke (deadlock risk). Budgeted, because a window closing
-		// mid-request never runs the callback.
+		// Budgeted: a window closing mid-request never runs the callback.
 		private static async Task<T> ReadOnDispatcherAsync<T>(
 			System.Windows.Threading.Dispatcher dispatcher, Func<T> read)
 		{
@@ -2398,16 +2305,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Window mid-close: its dispatcher is already shutting down.
 				Log("dispatcher dispatch failed: " + ex.Message);
 				tcs.TrySetResult(default(T));
 			}
 			return tcs.Task;
 		}
 
-		// Bar times ascend, so both bounds binary-search; both return `count` when
-		// nothing qualifies. AtOrAfter is the earliest bar with time >= t; After is
-		// strictly > t, i.e. the exclusive end of an inclusive [from, to] range.
 		private static int FirstBarAtOrAfter(Bars bars, int count, DateTime t)
 		{
 			int lo = 0, hi = count;

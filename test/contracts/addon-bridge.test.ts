@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NT8_ZONE_CAP } from "../../src/bridge/caps.js";
 import { INBOUND_SCHEMAS, OUTBOUND_SCHEMAS } from "../../src/bridge/protocol.js";
 import { REGISTRY } from "../../src/core/sessions/registry.js";
 import { CME_US_INDEX_FUTURES_ETH } from "../../src/core/sessions/templates.js";
@@ -235,10 +236,10 @@ describe("constants", () => {
     );
   });
 
-  it("the AddOn advertises connect_feed in its caps", () => {
+  it.each(["connect_feed", NT8_ZONE_CAP])("the AddOn advertises %s in its caps", (cap) => {
     const m = /WriteCaps\s*=\s*new\[\]\s*\{([^}]*)\}/.exec(cs.src);
     expect(m, "WriteCaps initializer not found").not.toBeNull();
-    expect([...m![1].matchAll(/"([\w.]+)"/g)].map((c) => c[1])).toContain("connect_feed");
+    expect([...m![1].matchAll(/"([\w.]+)"/g)].map((c) => c[1])).toContain(cap);
   });
 
   it.each([

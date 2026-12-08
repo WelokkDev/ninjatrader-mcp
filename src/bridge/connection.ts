@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import type { WebSocket } from "ws";
-import type { AddonCaps } from "./caps.js";
+import { staleZoneError, type AddonCaps } from "./caps.js";
 import { encode, parseMessage, type OutboundMessage, type InboundMessage } from "./protocol.js";
 
 export const HEARTBEAT_TIMEOUT_MS = 30_000;
@@ -8,12 +8,13 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * Rejected-request classifier; `wasSent` distinguishes provably-not-sent
- * (not-connected, send-failed) from ambiguous (timeout, disconnected,
+ * (not-connected, send-failed, refused) from ambiguous (timeout, disconnected,
  * remote-error). `code` carries the C# classifier on remote-error.
  */
 export type BridgeErrorKind =
   | "not-connected"
   | "send-failed"
+  | "refused"
   | "timeout"
   | "disconnected"
   | "remote-error";
@@ -70,9 +71,13 @@ interface ActiveConnection {
   ntVersion: string | null;
   instruments: string[];
   caps: string[] | null;
+  timeZone: string | null;
   helloReceived: boolean;
   watchdog: NodeJS.Timeout;
 }
+
+// Their replies go into the cache, so a wrong stamp would stay there.
+const BAR_REQUESTS: ReadonlySet<string> = new Set(["request_candles", "subscribe_bars"]);
 
 export class ConnectionManager {
   private active: ActiveConnection | null = null;
@@ -117,6 +122,11 @@ export class ConnectionManager {
     return this.active.caps ? [...this.active.caps] : null;
   }
 
+  /** NT8's zone id from the hello; null before it or when disconnected. */
+  getTimeZone(): string | null {
+    return this.active?.timeZone ?? null;
+  }
+
   onMessage<T extends InboundMessage["type"]>(
     type: T,
     handler: (message: Extract<InboundMessage, { type: T }>, request?: SentRequest) => void,
@@ -147,6 +157,10 @@ export class ConnectionManager {
   ): Promise<InboundMessage> {
     if (!this.active) {
       throw new BridgeRequestError("bridge not connected", "not-connected", false);
+    }
+    if (BAR_REQUESTS.has(type)) {
+      const stale = staleZoneError(this.active.caps, this.active.timeZone);
+      if (stale) throw new BridgeRequestError(`${type} refused: ${stale}`, "refused", false);
     }
 
     const id = randomUUID();
@@ -204,6 +218,7 @@ export class ConnectionManager {
       ntVersion: null,
       instruments: [],
       caps: null,
+      timeZone: null,
       helloReceived: false,
       watchdog: this.startWatchdog(),
     };
@@ -250,11 +265,13 @@ export class ConnectionManager {
         conn.ntVersion = msg.ntVersion;
         conn.instruments = [...msg.instruments];
         conn.caps = msg.caps ? [...msg.caps] : null;
+        conn.timeZone = msg.timeZone ?? null;
         conn.helloReceived = true;
         conn.lastHeartbeatAt = Date.now();
         console.error(
           `[bridge] hello received: NT ${msg.ntVersion}, instruments=[${msg.instruments.join(", ")}]` +
-            (msg.caps ? `, caps=[${msg.caps.join(", ")}]` : ", caps=<none> (pre-phase-2 AddOn)"),
+            (msg.caps ? `, caps=[${msg.caps.join(", ")}]` : ", caps=<none> (pre-phase-2 AddOn)") +
+            `, timeZone=${msg.timeZone ?? "<none>"}`,
         );
         break;
       case "heartbeat":

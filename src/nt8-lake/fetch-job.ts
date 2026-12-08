@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, rmdirSync, rmSync, st
 import { constants as osConstants, setPriority } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { capsError, type AddonCaps } from "../bridge/caps.js";
+import { capsError, isEasternZoneId, type AddonCaps } from "../bridge/caps.js";
 import {
   canonicalContract,
   contractForLabel,
@@ -65,6 +65,8 @@ export interface TickFetchDeps {
   fetch: BridgeCall;
   isConnected: () => boolean;
   caps: () => AddonCaps;
+  /** NT8's zone id from the hello, or null. */
+  timeZone?: () => string | null;
   dropPath: () => string | undefined;
   lakeRoot: () => string;
   calendarFor: (templateName: string) => SessionCalendar;
@@ -408,6 +410,15 @@ export class TickFetchManager {
   async start(args: StartTicksArgs): Promise<{ error: string } | { job: TickJobSnapshot }> {
     const pre = this.preflight();
     if ("error" in pre) return pre;
+    // An unreadable zone ("unknown(...)") is refused by the AddOn itself before it loads anything.
+    const zone = this.deps.timeZone?.() ?? null;
+    if (zone !== null && !zone.startsWith("unknown") && !isEasternZoneId(zone)) {
+      return {
+        error:
+          `NT8's time zone is "${zone}", not US Eastern. The tick lake stores Eastern days, so every day ` +
+          `would be loaded and then refused. Set NT8 to US Eastern (Tools → Options → General) to fetch ticks.`,
+      };
+    }
     if (!SUPPORTED_SYMBOLS.includes(args.symbol)) {
       return { error: `Unsupported symbol: ${args.symbol}. Supported: ${SUPPORTED_SYMBOLS.join(", ")}` };
     }

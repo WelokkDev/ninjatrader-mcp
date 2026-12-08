@@ -1,5 +1,5 @@
 import defaultDb from "./db/connection.js";
-import { getAddonCaps, isConnected, request } from "./bridge/index.js";
+import { getAddonCaps, getAddonTimeZone, isConnected, request } from "./bridge/index.js";
 import { frontContractFor } from "./core/cache/contracts.js";
 import { envSetting } from "./core/env-local.js";
 import { cacheReferenceBars, readCalendar } from "./nt8-lake/cache.js";
@@ -14,6 +14,7 @@ export const tickFetchManager = new TickFetchManager({
   fetch: (type, payload, timeoutMs) => prefetchManager.backgroundRequest(TICK_LANE, type, payload, timeoutMs),
   isConnected,
   caps: getAddonCaps,
+  timeZone: getAddonTimeZone,
   dropPath: () => envSetting("NT_TICK_DROP_PATH"),
   lakeRoot,
   calendarFor: (name) => readCalendar(defaultDb, name),

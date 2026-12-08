@@ -4,6 +4,19 @@
 /** An AddOn that predates `caps` supported exactly one write op. */
 export const PRE_CAPS_ADDON_CAPS: readonly string[] = ["place_order"];
 
+/** Advertised once the AddOn converts times through NT8's own zone; older AddOns assumed US Eastern. */
+export const NT8_ZONE_CAP = "times.nt8_zone";
+
+const RECOMPILE =
+  "recompile: copy every ninja-addon/addons/mcp-bridge*.cs into NT8 and press F5 in the NinjaScript Editor";
+
+// Windows ids. A regex on "Eastern" would also match Sydney and Cancun.
+const EASTERN_ZONE_IDS: ReadonlySet<string> = new Set(["Eastern Standard Time", "US Eastern Standard Time"]);
+
+export function isEasternZoneId(id: string): boolean {
+  return EASTERN_ZONE_IDS.has(id);
+}
+
 /** Hello `caps`: undefined until the hello arrives, null when disconnected or pre-caps. */
 export type AddonCaps = string[] | null | undefined;
 
@@ -13,8 +26,18 @@ export function capsError(op: string, caps: AddonCaps): string | null {
   }
   const supported = caps ?? PRE_CAPS_ADDON_CAPS;
   if (supported.includes(op)) return null;
+  return `the connected AddOn does not support ${op} — ${RECOMPILE}`;
+}
+
+/** Non-null when an AddOn that assumes Eastern is connected to an NT8 known to run in another zone. */
+export function staleZoneError(
+  caps: readonly string[] | null | undefined,
+  timeZone: string | null | undefined,
+): string | null {
+  if (caps?.includes(NT8_ZONE_CAP)) return null;
+  if (!timeZone || timeZone.startsWith("unknown") || isEasternZoneId(timeZone)) return null;
   return (
-    `the connected AddOn does not support ${op} — recompile: copy every ` +
-    `ninja-addon/addons/mcp-bridge*.cs into NT8 and press F5 in the NinjaScript Editor`
+    `NT8's time zone is "${timeZone}" but the connected AddOn converts bar times as US Eastern, ` +
+    `so every bar it sends is stamped wrong — ${RECOMPILE}`
   );
 }

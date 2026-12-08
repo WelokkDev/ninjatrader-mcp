@@ -1,7 +1,7 @@
-// Canonical timezone for the project. The NT8 AddOn converts inbound unix
-// seconds to ET wall-clock before handing them to the renderer; the candle
-// aggregator buckets in ET; user-facing dates ("April 30") are interpreted
-// as calendar days in this zone. Keep all timestamp logic anchored here.
+// Canonical timezone for the project. Bridge traffic is unix seconds (the
+// AddOn converts through NT8's own zone); the candle aggregator buckets in ET;
+// user-facing dates ("April 30") are interpreted as calendar days in this
+// zone. Keep all timestamp logic anchored here.
 export const EXCHANGE_TZ = "America/New_York";
 
 // ---------- shared Intl plumbing ----------

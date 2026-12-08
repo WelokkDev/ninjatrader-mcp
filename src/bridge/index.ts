@@ -72,6 +72,10 @@ export function getAddonCaps(): AddonCaps {
   return connections.getCaps();
 }
 
+export function getAddonTimeZone(): string | null {
+  return connections.getTimeZone();
+}
+
 export function onMessage<T extends InboundMessage["type"]>(
   type: T,
   handler: (message: Extract<InboundMessage, { type: T }>, request?: SentRequest) => void,

@@ -361,6 +361,23 @@ describe("refusals store nothing", () => {
     }
   });
 
+  it("an NT8 set to a zone other than US Eastern, before loading anything", async () => {
+    const h = harness({}, { timeZone: () => "Central Standard Time" });
+    const res = await h.manager.start({ symbol: "MNQ", start: day, end: day });
+    expect(res).toEqual({ error: expect.stringMatching(/"Central Standard Time", not US Eastern/) });
+    expect(h.addon.calls).toEqual([]);
+    noLake(h.root);
+  });
+
+  it("lets Eastern through, and an unreadable zone for the AddOn to refuse", async () => {
+    for (const zone of ["Eastern Standard Time", "unknown(local:Central Standard Time)"]) {
+      const h = harness({}, { timeZone: () => zone });
+      const res = await h.manager.start({ symbol: "MNQ", start: day, end: day });
+      if ("error" in res) throw new Error(res.error);
+      await h.manager.whenSettled(res.job.jobId);
+    }
+  });
+
   it("an AddOn whose reply names another file format", async () => {
     const h = harness({ reply: (r) => ({ ...r, addonVersion: "1" }) });
     const { day: d } = await h.run({ start: day, end: day });

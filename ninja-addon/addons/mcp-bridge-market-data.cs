@@ -19,10 +19,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
 	public partial class McpBridge
 	{
-		// Raw timeframes this bridge will serve via request_candles. Keep in
-		// sync with RAW_TIMEFRAMES in the server's src/core/constants.ts.
-		// "1d" is historical-fetch only — subscribe_bars rejects it (see
-		// HandleSubscribeBars); the server's LIVE_TIMEFRAMES matches.
+		// Keep in sync with RAW_TIMEFRAMES in src/core/constants.ts.
 		private static readonly HashSet<string> ALLOWED_RAW_TIMEFRAMES =
 			new HashSet<string>(StringComparer.Ordinal) { "1s", "5s", "15s", "1m", "5m", "15m", "1d" };
 
@@ -46,22 +43,29 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private static readonly DateTime UnixEpoch =
 			new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
-		// CME RTH bar times come back in US Eastern. Windows id "Eastern Standard Time"
-		// covers DST automatically.
+		// For session dates and Day bars only; every other NT8 time is in NtTimeZone().
 		private static readonly TimeZoneInfo EasternTz =
 			TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
 
-		private static DateTime UnixSecondsToExchangeTime(long unix)
+		private static DateTime UnixSecondsToNtTime(long unix)
 		{
-			var utc = UnixEpoch.AddSeconds(unix);
-			var et  = TimeZoneInfo.ConvertTimeFromUtc(utc, EasternTz);
-			return DateTime.SpecifyKind(et, DateTimeKind.Unspecified);
+			return UnixSecondsToZoneTime(unix, NtTimeZone());
 		}
 
-		private static long ExchangeTimeToUnixSeconds(DateTime exchangeTime)
+		private static long NtTimeToUnixSeconds(DateTime ntTime)
 		{
-			var unspecified = DateTime.SpecifyKind(exchangeTime, DateTimeKind.Unspecified);
-			var utc         = TimeZoneInfo.ConvertTimeToUtc(unspecified, EasternTz);
+			return ZoneTimeToUnixSeconds(ntTime, NtTimeZone());
+		}
+
+		private static DateTime UnixSecondsToZoneTime(long unix, TimeZoneInfo tz)
+		{
+			var local = TimeZoneInfo.ConvertTimeFromUtc(UnixEpoch.AddSeconds(unix), tz);
+			return DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
+		}
+
+		private static long ZoneTimeToUnixSeconds(DateTime local, TimeZoneInfo tz)
+		{
+			var utc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), tz);
 			return (long) (utc - UnixEpoch).TotalSeconds;
 		}
 
@@ -80,16 +84,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// NT8's session, and its roll, begin at 18:00 ET: from then on the date
-		// that matters is tomorrow's.
+		// NT8's session, and its roll, begin at 18:00 ET: from then on the date is tomorrow's.
 		private static DateTime SessionDateEastern()
 		{
 			return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, EasternTz).AddHours(6).Date;
 		}
 
-		// Rejects NT8's non-contract records: the template (MinValue/1900) and the
-		// MaxDate "never expires" placeholder, which has no delivery month — the
-		// feed returns zero bars for it, with no error.
+		// Rejects NT8's template record (MinValue/1900) and its MaxDate "never expires"
+		// placeholder, for which the feed silently returns zero bars.
 		private static bool IsRealContract(Instrument inst)
 		{
 			if (inst == null) return false;
@@ -106,8 +108,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 			{ "ES", "NQ", "YM", "RTY", "MES", "MNQ", "MYM", "M2K" };
 
-		// NT8's Expiry is the FIRST of the delivery month, not the last trading day
-		// (NQ DEC26 reads 2026-12-01); there is no other date member.
+		// NT8's Expiry is the 1st of the delivery month; no member holds the last trading day.
 		private static DateTime LastTradeDay(Instrument inst)
 		{
 			var e    = inst.Expiry;
@@ -128,8 +129,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			catch { return false; }
 		}
 
-		// Installs render contract names as either "NQ 09-26" or "NQ SEP26";
-		// assuming one silently disables every name-based path on the other.
+		// Installs render contract names as either "NQ 09-26" or "NQ SEP26".
 		private static bool IsFullContractName(string symbol)
 		{
 			return symbol != null
@@ -148,10 +148,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			};
 		}
 
-		// A bare symbol resolves badly two ways: GetInstrument returns null on some
-		// installs, and the root is often an equity ticker too ("ES" is Eversource,
-		// "CL" is Colgate) whose master has no rollover table. Hence futures-only,
-		// with a catalog scan behind it.
+		// GetInstrument on a bare root returns null on some installs, and the root is often
+		// an equity ticker too ("ES" is Eversource) whose master has no rollover table.
 		private static MasterInstrument MasterFor(string symbol)
 		{
 			try
@@ -182,9 +180,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return null;
 		}
 
-		// What resolved, and on whose authority. Reads take any real contract;
-		// risk-adding orders need attested + tradable; risk-reducing ops reach
-		// every exposed contract.
 		private sealed class Resolution
 		{
 			public Instrument Instrument;
@@ -194,8 +189,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public static readonly Resolution None = new Resolution { Source = "none" };
 		}
 
-		// The authority on which contract is front: the active row is the latest
-		// whose Date has passed. Windows are [Date, next Date), matching the server.
+		// The active row is the latest whose Date has passed: windows are [Date, next Date),
+		// by calendar day, as on the server.
 		private Instrument FrontMonthFromRollovers(string symbol, DateTime today)
 		{
 			var inv    = System.Globalization.CultureInfo.InvariantCulture;
@@ -224,9 +219,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{
 					if (r == null) continue;
 					if (r.ContractMonth == DateTime.MinValue || r.Date == DateTime.MinValue) continue;
-					var rd = r.Date.Date; // the server compares yyyy-MM-dd
-					if (rd > today) continue;              // window has not opened yet
-					if (found && rd < bestRoll) continue;  // keep the latest opened window
+					var rd = r.Date.Date;
+					if (rd > today) continue;
+					if (found && rd < bestRoll) continue;
 					bestRoll  = rd;
 					bestMonth = r.ContractMonth;
 					found     = true;
@@ -234,8 +229,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// NT8 rebuilds this collection on the UI thread while pool threads
-				// enumerate it ("Collection was modified").
+				// NT8 rebuilds it on the UI thread mid-enumeration ("Collection was modified").
 				Log("ResolveInstrument: RolloverCollection enumeration threw for '"
 					+ symbol + "': " + ex.Message);
 				return null;
@@ -252,7 +246,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			var wanted = bestMonth.ToString("yyyy-MM", inv)
 				+ " (window opened " + bestRoll.ToString("yyyy-MM-dd", inv) + ")";
 
-			// Match on delivery month, not name: renderings differ per install.
 			try
 			{
 				foreach (var i in Instrument.All)
@@ -281,7 +274,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return null;
 			}
 
-			// Fallback: ask NT by name, in case the month is not enumerated.
 			foreach (var cand in ContractNameCandidates(master.Name, bestMonth))
 			{
 				Instrument inst = null;
@@ -314,7 +306,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			var inv   = System.Globalization.CultureInfo.InvariantCulture;
 			var key   = symbol + "|" + today.ToString("yyyy-MM-dd", inv);
 
-			// Attested answers only: a guess must stay retryable, never served as fact.
+			// Caches attested answers only: a guess must stay retryable.
 			Resolution cached;
 			if (instrumentCache.TryGetValue(key, out cached)) return cached;
 
@@ -325,7 +317,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 		private Resolution ResolveUncached(string symbol, DateTime today)
 		{
-			// 1) The caller picked the expiry: honour it, never substitute.
+			// The caller picked the expiry: honour it, never substitute.
 			if (IsFullContractName(symbol))
 			{
 				Instrument inst = null;
@@ -345,12 +337,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return Resolution.None;
 			}
 
-			// 2) NT8's rollover table decides the front month.
 			var byTable = FrontMonthFromRollovers(symbol, today);
 			if (byTable != null)
 				return new Resolution { Instrument = byTable, Source = "rollover-table", Attested = true, Tradable = true };
 
-			// 3) Soonest unexpired contract; cannot know a roll has been scheduled.
+			// Soonest unexpired contract; cannot know a roll has been scheduled.
 			try
 			{
 				Instrument frontMonth = null;
@@ -379,8 +370,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				Log("ResolveInstrument: Instrument.All scan threw: " + ex.Message);
 			}
 
-			// 4) Probe computed names, for a contract NT8 knows but does not
-			//    enumerate in Instrument.All.
+			// For a contract NT8 knows but does not enumerate in Instrument.All.
 			try
 			{
 				for (int offset = 0; offset < 24; offset++)
@@ -432,7 +422,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return r.Instrument;
 		}
 
-		// Arming preflight: what a bare symbol binds now, and on whose authority.
 		private void HandleResolveInstrument(IDictionary<string, object> obj)
 		{
 			var id     = GetString(obj, "id");
@@ -464,8 +453,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				"resolve_instrument_result " + symbol + " → " + (contract ?? "<none>") + " (" + r.Source + ")");
 		}
 
-		// Risk-reducing: a bare symbol is every contract of the master the account
-		// is exposed to, plus the front — a rolled-away position must stay reachable.
+		// Risk-reducing: a position left on a rolled-away contract must stay reachable.
 		private static List<Instrument> ExposureOfMaster(Account account, string symbol, Instrument front)
 		{
 			var byName = new Dictionary<string, Instrument>(StringComparer.Ordinal);
@@ -569,11 +557,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Best-effort name of the feed currently serving bars, biased so the
-		// Simulated Data Feed wins when connected: the server rejects sim bars,
-		// so over-reporting "sim" only forces a harmless refetch while
-		// under-reporting would poison the cache. Phase 1 needs just the
-		// sim/real split; Phase 2 refines the real-provider name.
+		// Best-effort; Simulated Data Feed wins when connected. The server rejects sim bars, so
+		// over-reporting sim only forces a refetch while under-reporting poisons the cache.
 		private static string ClassifyDataSource()
 		{
 			try
@@ -604,8 +589,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// The table NT8 merged across, sent with every candles_response. Null =
-		// read failed; empty = NT8 has no table and so did not merge.
+		// The table NT8 merged across. Null = read failed; empty = no table, so no merge.
 		private static List<object> RolloverWindows(Instrument instrument)
 		{
 			var inv  = System.Globalization.CultureInfo.InvariantCulture;
@@ -634,8 +618,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return rows;
 		}
 
-		// UseGlobalSettings / UseDefault resolved through Tools > Options > Market
-		// data. On failure returns UseDefault, which PriceBasisOf maps to unknown.
+		// On failure returns UseDefault, which PriceBasisOf maps to unknown.
 		private static MergePolicy EffectiveMergePolicy(BarsRequest request)
 		{
 			try
@@ -652,26 +635,21 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Price basis of the bars a policy produces. MergeBackAdjusted shifts ALL
-		// history by the accumulated roll gaps, so those bars are not comparable
-		// with as-traded ones and must never land in the same cache unlabelled.
-		// "unknown" is preserved as such rather than assumed safe.
+		// MergeBackAdjusted shifts all history by the accumulated roll gaps, so its bars
+		// must never share a cache with as-traded ones unlabelled.
 		private static string PriceBasisOf(MergePolicy policy)
 		{
 			switch (policy)
 			{
 				case MergePolicy.MergeBackAdjusted:    return "back_adjusted";
 				case MergePolicy.MergeNonBackAdjusted: return "as_traded";
-				// One expiry, never stitched, so nothing is adjusted — but it is
-				// also not continuous: a range spanning a roll silently returns
-				// the current contract's own older prices.
+				// One expiry, never adjusted, but not continuous: a range spanning a roll
+				// silently returns this contract's own older prices.
 				case MergePolicy.DoNotMerge:           return "as_traded";
 				default:                               return "unknown";
 			}
 		}
 
-		// Serialize a template's NT8-declared holidays (fully closed) and
-		// partial holidays (early close / late begin).
 		private void HandleRequestSessionCalendar(IDictionary<string, object> obj)
 		{
 			var id                   = GetString(obj, "id");
@@ -705,7 +683,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{
 					holidays.Add(new Dictionary<string, object>
 					{
-						// InvariantCulture, same reason as above.
 						{ "date",        kvp.Key.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) },
 						{ "description", kvp.Value ?? "" },
 					});
@@ -745,9 +722,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ " holidays=" + holidays.Count + " partial=" + partialHolidays.Count);
 		}
 
-		// Shared TF / trading-hours resolution — one impl for request_candles and
-		// subscribe_bars so the two paths cannot drift.
-
 		private static bool TryResolveBarsPeriod(string timeframe,
 			out BarsPeriodType periodType, out int periodValue,
 			out string resolvedTimeframe, out string error)
@@ -770,9 +744,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				error = "Malformed timeframe: '" + timeframe + "'";
 				return false;
 			}
-			// 'd' => BarsPeriodType.Day: NT8 builds one bar per session using the
-			// SAME TradingHours template resolved below, which is what makes a
-			// daily bar line up with the server's session-days.
+			// NT8 cuts one Day bar per TradingHours session, matching the server's session-days.
 			if (unit == 's')      periodType = BarsPeriodType.Second;
 			else if (unit == 'd') periodType = BarsPeriodType.Day;
 			else                  periodType = BarsPeriodType.Minute;
@@ -910,7 +882,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			if (string.IsNullOrEmpty(tradingHoursTemplate))
 			{
-				// Fail closed: do NOT silently fall back to RTH or any other template.
 				SendErrorResponse(id, "request_candles missing required field: tradingHoursTemplate");
 				return;
 			}
@@ -947,12 +918,22 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return;
 			}
 
+			// A Day bar carries its trading date, not a moment: read through a zone
+			// east of the exchange, that date would land in the previous session.
+			TimeZoneInfo barsTz;
+			try { barsTz = barsPeriodType == BarsPeriodType.Day ? EasternTz : NtTimeZone(); }
+			catch (Exception ex)
+			{
+				SendErrorResponse(id, "request_candles: NT8's time zone: " + ex.Message, "bad_time_zone");
+				return;
+			}
+
 			DateTime fromDt;
 			DateTime toDt;
 			try
 			{
-				fromDt = UnixSecondsToExchangeTime(fromUnix.Value);
-				toDt   = UnixSecondsToExchangeTime(toUnix.Value);
+				fromDt = UnixSecondsToZoneTime(fromUnix.Value, barsTz);
+				toDt   = UnixSecondsToZoneTime(toUnix.Value, barsTz);
 			}
 			catch (Exception ex)
 			{
@@ -980,8 +961,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			Log("request_candles id=" + id + " symbol=" + symbol + " tf=" + timeframe
 				+ " from=" + fromUnix.Value + " to=" + toUnix.Value
 				+ " | resolved=" + DescribeInstrument(instrument)
-				+ " | ET window=" + fromDt.ToString("yyyy-MM-dd HH:mm:ss")
-				+ " → " + toDt.ToString("yyyy-MM-dd HH:mm:ss"));
+				+ " | window=" + fromDt.ToString("yyyy-MM-dd HH:mm:ss")
+				+ " → " + toDt.ToString("yyyy-MM-dd HH:mm:ss") + " " + barsTz.Id);
 
 			try
 			{
@@ -1005,7 +986,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 							var count = bars.Bars.Count;
 							for (int i = 0; i < count; i++)
 							{
-								var ts = ExchangeTimeToUnixSeconds(bars.Bars.GetTime(i));
+								var ts = ZoneTimeToUnixSeconds(bars.Bars.GetTime(i), barsTz);
 								if (i == 0) firstTs = ts;
 								lastTs = ts;
 								candles.Add(new Dictionary<string, object>
@@ -1066,7 +1047,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{ "symbol",    symbol },
 				{ "timeframe", timeframe },
 				{ "candles",   candles },
-				// Feed that served this fetch; the server rejects sim-feed bars.
 				{ "dataSource", ClassifyDataSource() },
 				{ "priceBasis",  PriceBasisOf(mergePolicy) },
 				{ "mergePolicy", mergePolicy.ToString() },
@@ -1185,11 +1165,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return;
 			}
 
-			var tz = GetConfiguredTimeZone();
+			TimeZoneInfo tz;
 			long dayFromTs, dayToTs;
 			try
 			{
-				if (tz == null) throw new InvalidOperationException("the time zone in Tools > Options > General is unreadable");
+				tz        = NtTimeZone();
 				dayFromTs = LocalToTs(day, tz);
 				dayToTs   = LocalToTs(day.AddDays(1), tz);
 			}
@@ -1561,28 +1541,25 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 		private const int LiveSeedBarsBack      = 30;   // enough to establish the index baseline
 		private const int LiveSendQueueCapacity = 2048; // beyond this, bars drop (TS-side heal recovers)
-		private const int BackfillThresholdBars = 2;    // older than 2 bar-widths at emit => backfill:true
-		// ...but never tighter than this — at 1s the bar-width window alone is 2
-		// SECONDS, which would mistag live bars backfill:true on ordinary emit
-		// latency and silently stall consumers that skip stale closes.
+		private const int BackfillThresholdBars = 2;
+		// Floor: at 1s, 2 bar-widths is 2 s, and ordinary emit latency would mistag
+		// live bars backfill:true, stalling consumers that skip stale closes.
 		private const int BackfillThresholdMinSeconds = 30;
 
 		private class LiveSub
 		{
 			public string      Key;        // symbol + "|" + timeframe
-			public string      Symbol;     // roster symbol, e.g. "MNQ"
-			public string      Timeframe;  // "1s" | "5s" | "15s" | "1m" | "5m" | "15m"
+			public string      Symbol;
+			public string      Timeframe;
 			public string      TradingHoursTemplate; // internal key, for reconnect re-resolution
 			public string      Nt8TradingHours;      // NT8 name the server sent; null = use the map
 			public int         TfSeconds;
 			public Instrument  Instrument;
-			public string      Source;     // how Instrument was chosen — see Resolution
+			public string      Source;
 			public bool        Attested;
 			public BarsRequest Request;
-			// Per-sub closure (no reliance on Update's undocumented sender);
-			// kept for detach.
+			// Per-sub closure, not Update's undocumented sender; kept for detach.
 			public EventHandler<BarsUpdateEventArgs> Handler;
-			// subscribe_bars ids awaiting the seed callback's verdict.
 			public List<string> PendingAckIds = new List<string>();
 			public int         LastMaxIndex = -1;
 			public bool        Seeded;
@@ -1592,18 +1569,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private readonly Dictionary<string, LiveSub> liveSubs
 			= new Dictionary<string, LiveSub>(StringComparer.Ordinal);
 		private readonly object liveLock = new object();
-		// Serializes RecreateAllLiveSubs (two providers reconnecting at once).
+		// Serializes recreate and rebind; two providers can reconnect at once.
 		private readonly object recreateGate = new object();
 
-		// Ordered single-writer queue for live sends — the fire-and-forget path
-		// does not preserve FIFO, and seq-carrying bars must never reorder.
+		// SendFireAndForget does not preserve FIFO, and seq-carrying bars must never reorder.
 		private BlockingCollection<string> liveSendQueue;
 		private Task liveSendWorker;
-
-		// live bar subscriptions — one BarsRequest per (symbol, timeframe). Close
-		// detection is index-advance: when Update's MaxIndex passes the high-water
-		// mark, every index in between just closed (never assume MaxIndex-1).
-		// Payloads build under liveLock, send via the ordered queue.
 
 		private async Task LiveSendLoopAsync(CancellationToken ct)
 		{
@@ -1722,11 +1693,16 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			if (periodType == BarsPeriodType.Day)
 			{
-				// A Day bar closes once per session, and the tfSeconds math plus
-				// the server's gap/heal machinery below are built on intraday
-				// grids. Daily is fetched, not streamed.
+				// tfSeconds and the server's gap/heal machinery are built on intraday grids.
 				SendErrorResponse(id, "subscribe_bars does not support '" + timeframe
 					+ "': daily bars are historical-fetch only. Use request_candles.");
+				return;
+			}
+
+			try { NtTimeZone(); }
+			catch (Exception ex)
+			{
+				SendErrorResponse(id, "subscribe_bars: NT8's time zone: " + ex.Message, "bad_time_zone");
 				return;
 			}
 
@@ -1757,9 +1733,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			{
 				if (liveSubs.TryGetValue(key, out sub))
 				{
-					// Idempotent re-subscribe: only claim alreadyActive once truly
-					// live. During a pending seed, park the id — the seed callback
-					// answers it.
+					// Until seeded, park the id: the seed callback answers it.
 					if (sub.Seeded)
 					{
 						QueueSubscribeAck(id, symbol, resolvedTf,
@@ -1797,8 +1771,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			StartLiveRequest(sub, periodType, periodValue, tradingHours, true);
 		}
 
-		// Creates and seeds the BarsRequest for `sub`; answers parked subscribe
-		// ids when ackPending. Also the re-seed path after a provider reconnect.
 		private void StartLiveRequest(LiveSub sub, BarsPeriodType periodType,
 			int periodValue, TradingHours tradingHours, bool ackPending)
 		{
@@ -1829,7 +1801,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return;
 			}
 
-			// Per-sub closure: the handler carries its own sub reference.
 			EventHandler<BarsUpdateEventArgs> handler = (s, e) => OnLiveBarsUpdate(sub, e);
 			lock (liveLock)
 			{
@@ -1846,8 +1817,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{
 						if (errorCode != ErrorCode.NoError)
 						{
-							// Seed failed: remove + dispose so a retry isn't wedged;
-							// truthful nack.
+							// Remove and dispose so a retry isn't wedged.
 							List<string> nackIds;
 							lock (liveLock)
 							{
@@ -1869,21 +1839,19 @@ namespace NinjaTrader.NinjaScript.AddOns
 						int  seedCount  = bars != null && bars.Bars != null ? bars.Bars.Count : 0;
 						long seedLastTs = 0;
 						if (seedCount > 0)
-							seedLastTs = ExchangeTimeToUnixSeconds(bars.Bars.GetTime(seedCount - 1));
+							seedLastTs = NtTimeToUnixSeconds(bars.Bars.GetTime(seedCount - 1));
 
 						bool stillWanted;
 						List<string> ackIds;
 						lock (liveLock)
 						{
-							// An unsubscribe may have raced the seed — don't bring an
-							// unregistered sub live or leak its BarsRequest.
+							// An unsubscribe may have raced the seed.
 							LiveSub cur;
 							stillWanted = liveSubs.TryGetValue(sub.Key, out cur)
 								&& object.ReferenceEquals(cur, sub);
 							if (stillWanted)
 							{
-								// Last seeded bar counts as forming: emission starts
-								// when MaxIndex advances past it — no first-close
+								// The last seeded bar counts as forming: no first-close
 								// drop, no history replay.
 								sub.LastMaxIndex = seedCount - 1;
 								sub.Seeded       = true;
@@ -1932,6 +1900,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
+		// Every index between the high-water mark and MaxIndex just closed, not only MaxIndex-1.
 		private void OnLiveBarsUpdate(LiveSub sub, BarsUpdateEventArgs e)
 		{
 			try
@@ -1939,8 +1908,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				List<string> payloads = null;
 				lock (liveLock)
 				{
-					// Reject events for unsubscribed/replaced subs and anything
-					// arriving before the seed completes.
 					LiveSub current;
 					if (!liveSubs.TryGetValue(sub.Key, out current)) return;
 					if (!object.ReferenceEquals(current, sub)) return;
@@ -1952,12 +1919,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 					var series = e.BarsSeries;
 					if (series == null) return;
 					var nowUnix = (long) (DateTime.UtcNow - UnixEpoch).TotalSeconds;
-					// Classify once per batch, not per bar.
 					var barSource = ClassifyDataSource();
-					// Live bars land in the same table as historical ones, so they
-					// carry the same label. The two policies agree on the front
-					// month (back-adjustment leaves the current contract
-					// unshifted) — label it anyway, so a later policy change shows.
+					// Labelled like the historical bars they share a table with. Both policies
+					// leave the front month unshifted, but a later policy change must show.
 					var barBasis = sub.Request != null
 						? PriceBasisOf(EffectiveMergePolicy(sub.Request))
 						: "unknown";
@@ -1965,7 +1929,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					payloads = new List<string>();
 					for (int i = Math.Max(sub.LastMaxIndex, 0); i < newMax; i++)
 					{
-						long ts = ExchangeTimeToUnixSeconds(series.GetTime(i));
+						long ts = NtTimeToUnixSeconds(series.GetTime(i));
 						sub.Seq++;
 						var msg = new Dictionary<string, object>
 						{
@@ -1997,7 +1961,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					}
 					sub.LastMaxIndex = newMax;
 				}
-				// Built under liveLock, sent after — the queue preserves order.
 				if (payloads != null)
 					foreach (var p in payloads)
 						QueueLiveSend(p, "bar_close " + sub.Key);
@@ -2039,8 +2002,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			if (sub != null)
 			{
-				// Outside liveLock: Dispose may block on an in-flight Update
-				// that wants the lock (lock-ordering discipline).
 				DetachAndDispose(sub);
 				Log("unsubscribed " + key);
 			}
@@ -2051,8 +2012,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			QueueUnsubscribeAck(id, symbol, timeframe, sub != null);
 		}
 
-		// Dispose and recreate every live BarsRequest. Seq keeps counting (the
-		// TS side reads continuity from timestamps). Serialized by recreateGate.
 		private void RecreateAllLiveSubs()
 		{
 			lock (recreateGate)
@@ -2061,9 +2020,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Subs bind one instrument for life; NT8 rolls without them. Once per
-		// session date and on hello, re-create any whose attested front month
-		// moved. Never onto a guess.
+		// Subs bind one instrument for life and NT8 rolls without them: re-create any
+		// whose attested front month moved, never onto a guess.
 		private void MaybeRebindOnSessionChange(string why)
 		{
 			var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -2160,7 +2118,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					lock (liveLock) { liveSubs.Remove(sub.Key); }
 					continue;
 				}
-				// Re-resolve from the sub's OWN template key — never guess.
 				TradingHours tradingHours;
 				string       nt8TemplateName;
 				string       thError;

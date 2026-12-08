@@ -19,9 +19,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
 	public partial class McpBridge
 	{
-		// position tracking state — read-only observation, never creates/changes/
-		// cancels orders. posLock guards the wired set, streaming flag, and the seq
-		// shared by position_event/position_sync (drop detection + ordering).
+		// posLock is a leaf lock. Payloads build outside it; seq + enqueue happen under it so wire
+		// order matches seq order.
 
 		private class AccountHandlers
 		{
@@ -35,14 +34,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private readonly object posLock = new object();
 		private bool positionsStreaming;
 		private long positionSeq;
-
-		// account / position tracking — read-only observation of Account.All.
-		// WireAccounts() reconciles per-account handlers against Account.All (re-run
-		// on AccountStatusUpdate and provider reconnect); position_sync re-anchors
-		// the server after subscribe / reconnect / roster change.
-		//
-		// posLock is a LEAF lock: payloads build outside it, then seq + enqueue
-		// happen atomically under it so wire order always matches seq order.
 
 		private void OnAccountStatusUpdate(object sender, AccountStatusEventArgs e)
 		{
@@ -60,7 +51,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Reconcile per-account handlers with Account.All. Idempotent.
 		private void WireAccounts()
 		{
 			var current = new List<Account>();
@@ -78,9 +68,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return;
 			}
 
-			// Membership reconciles under posLock; NT event accessors (+=/-=)
-			// only OUTSIDE it — dispatching NT threads take posLock in the
-			// handlers, so nesting the accessors would risk lock-order inversion.
+			// NT event accessors (+=/-=) run outside posLock: handlers take posLock on NT threads,
+			// so nesting them would risk lock-order inversion.
 			var toAttach = new List<KeyValuePair<Account, AccountHandlers>>();
 			var toDetach = new List<KeyValuePair<Account, AccountHandlers>>();
 			lock (posLock)
@@ -158,7 +147,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			try { if (h.OnExecution != null) a.ExecutionUpdate -= h.OnExecution; } catch { /* already gone */ }
 		}
 
-		// position event handlers (NT threads; must never throw)
+		// Position event handlers run on NT threads and must never throw.
 
 		private void OnAccountPositionUpdate(Account account, PositionEventArgs e)
 		{
@@ -167,9 +156,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 				if (!IsStreamingPositions()) return;
 				if (e == null || e.Position == null || e.Position.Instrument == null) return;
 
-				// e.MarketPosition/e.Quantity/e.AveragePrice are the account's
-				// actual aggregate; e.Position.* can lag or cover only the
-				// updating slice. Always serialize the account-level values.
+				// e.MarketPosition/Quantity/AveragePrice are the account's aggregate;
+				// e.Position.* can lag or cover only the updating slice.
 				var payload = new Dictionary<string, object>
 				{
 					{ "position", BuildPositionCore(
@@ -228,7 +216,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			lock (posLock) { return positionsStreaming; }
 		}
 
-		// seq + enqueue are atomic under posLock (wire order == seq order).
 		private void QueuePositionEvent(Account account, string kind,
 			Dictionary<string, object> fields)
 		{
@@ -250,8 +237,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				QueueLiveSend(Json.Serialize(msg), "position_event " + kind);
 			}
 		}
-
-		// payload builders (all reads best-effort)
 
 		private static void PutFinite(Dictionary<string, object> d, string key, double v)
 		{
@@ -293,8 +278,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return d;
 		}
 
-		// Snapshot flavor: best-effort unrealized PnL and last market price —
-		// both need flowing NT market data; omit, never guess.
+		// Unrealized PnL and last price need flowing market data; omit them, never guess.
 		private static Dictionary<string, object> BuildPositionSnapshot(Position pos)
 		{
 			var d = BuildPositionCore(pos.Instrument, pos.MarketPosition.ToString(),
@@ -312,7 +296,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{
 					PutFinite(d, "marketPrice", md.Last.Price);
 					if (md.Last.Time > DateTime.MinValue)
-						d["marketPriceTs"] = ExchangeTimeToUnixSeconds(md.Last.Time);
+						d["marketPriceTs"] = NtTimeToUnixSeconds(md.Last.Time);
 				}
 			}
 			catch { /* no market data subscription */ }
@@ -339,7 +323,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			try
 			{
 				if (o.Time > DateTime.MinValue)
-					d["time"] = ExchangeTimeToUnixSeconds(o.Time);
+					d["time"] = NtTimeToUnixSeconds(o.Time);
 			}
 			catch { /* unparseable order time */ }
 			if (!string.IsNullOrEmpty(o.Oco)) d["oco"] = o.Oco;
@@ -361,7 +345,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			try
 			{
 				if (x.Time > DateTime.MinValue)
-					d["time"] = ExchangeTimeToUnixSeconds(x.Time);
+					d["time"] = NtTimeToUnixSeconds(x.Time);
 			}
 			catch { /* unparseable execution time */ }
 			if (!string.IsNullOrEmpty(x.Name)) d["orderName"] = x.Name;
@@ -380,8 +364,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			catch { return false; }
 		}
 
-		// Full per-account snapshot: identity, account values, non-flat
-		// positions, and non-terminal (working) orders.
 		private static Dictionary<string, object> BuildAccountSnapshot(Account a)
 		{
 			var d = new Dictionary<string, object> { { "name", a.Name ?? "" } };
@@ -467,8 +449,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return list;
 		}
 
-		// position request handlers (Task.Run context)
-
 		private void HandleRequestPositions(IDictionary<string, object> obj)
 		{
 			var id = GetString(obj, "id");
@@ -517,7 +497,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					foreach (var a in wiredAccounts.Keys) wired.Add(a);
 				}
 
-				// NT property reads happen outside posLock (leaf-lock discipline).
 				var names = new List<string>();
 				foreach (var a in wired)
 				{
@@ -537,7 +516,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					"subscribe_positions_ack id=" + id + " accounts=" + names.Count);
 				Log("position streaming ON (" + names.Count + " account(s) wired)");
 
-				// Authoritative baseline so the server's state starts anchored.
 				SendPositionSync("subscribed");
 			}
 			catch (Exception ex)
@@ -562,8 +540,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					removed = positionsStreaming;
 					positionsStreaming = false;
 				}
-				// Handlers stay wired but gated — cheaper and safer than
-				// re-wiring on every toggle.
+				// Handlers stay wired, just gated: cheaper and safer than re-wiring on each toggle.
 				var payload = new Dictionary<string, object>
 				{
 					{ "v",       1 },
@@ -580,8 +557,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Full snapshot via the ORDERED live queue (seq-stamped) so it can't
-		// overtake earlier events. No-op while streaming is off.
+		// Ordered, seq-stamped live queue so the sync can't overtake earlier events.
 		private void SendPositionSync(string reason)
 		{
 			try
@@ -610,12 +586,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// order placement (write path) — the KEYSTONE safety gate, independent of
-		// the TS-side gate and (no C# compiler on the trading machine) not
-		// recompilable away by an agent. Fails closed: missing/garbled
-		// trading.config.json, disabled flag, off-allow-list account, or over-cap
-		// quantity all reject before Submit(). Idempotency: a repeated
-		// clientOrderId replays the prior ack instead of firing a second order.
+		// Keystone gate, independent of the TS-side gate; an agent can't recompile it away (no C#
+		// compiler on the trading machine). Fails closed: missing or garbled config blocks orders.
 
 		private const string TradingConfigFileName = "trading.config.json";
 
@@ -628,11 +600,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public string Contract;
 			public string OrderId;
 			public string State;
-			// Tick-rounded prices; 0 = n/a. Kept so a dedup replay echoes them.
+			// Tick-rounded; 0 = n/a. Kept so a dedup replay echoes them.
 			public double LimitPrice;
 			public double StopPrice;
-			// false = in-flight reservation (Submit() not yet succeeded);
-			// true = real submitted order whose ack can be replayed.
+			// false = in-flight reservation (not yet submitted); true = submitted, ack replayable.
 			public bool   Completed;
 		}
 
@@ -644,7 +615,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 		}
 
 		// Re-read every submit so the gate can be toggled without an NT8 restart.
-		// Returns null on any problem — the caller treats null as "disabled."
 		private TradingGateConfig LoadTradingGate()
 		{
 			var path = Path.Combine(Globals.UserDataDir, TradingConfigFileName);
@@ -711,17 +681,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return false;
 		}
 
-		// Risk-reducing ops (cancel_order / cancel_all / flatten): allow-list
-		// membership ONLY — deliberately ignores `enabled`/maxQty so these
-		// exposure-reducing ops keep working through a kill-switch. Fails
-		// closed: null gate (missing/garbled config) => no allow-list => block.
+		// Risk-reducing ops (cancel, cancel_all, flatten) check only the allow-list so they keep
+		// working through the kill-switch. A null gate still blocks.
 		private static bool RiskReducingAllowed(TradingGateConfig gate, string accountName)
 		{
 			return gate != null && gate.allowAccounts != null && gate.allowAccounts.Contains(accountName);
 		}
 
-		// Prefer a live (non-terminal) match; else return the newest terminal one
-		// so the caller can report already-terminal + which state it ended in.
+		// Falls back to the newest terminal match so callers can report the state it ended in.
 		private static Order FindWorkingOrderByName(Account a, string name)
 		{
 			var matches = new List<Order>();
@@ -747,7 +714,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return newestTerminal;
 		}
 
-		// Brokers reject off-tick prices; round before use, echo effective in ack.
+		// Brokers reject off-tick prices.
 		private static double RoundToTick(Instrument inst, double price)
 		{
 			if (!(price > 0)) return price;
@@ -760,14 +727,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			var id = GetString(obj, "id");
 			if (string.IsNullOrEmpty(id)) { Log("place_order missing id; dropping"); return; }
 
-			// reserved  : an in-flight placeholder was inserted for clientOrderId.
-			// committed : Submit() succeeded — never auto-remove the reservation
-			//             past this point, or a retry would double-fire.
-			// ambiguous : Submit() itself threw, so it's not provably unsent either
-			//             — keep the reservation so a same-id retry is refused
-			//             rather than silently resubmitted.
-			// The finally below removes the reservation only when none of the above
-			// hold, so a genuinely pre-Submit blocked/failed id stays retryable.
+			// The reservation is released only if Submit() never ran. After a success (committed)
+			// or a throw (ambiguous), a same-id retry is replayed or refused, never resubmitted.
 			string clientOrderId = null;
 			bool   reserved  = false;
 			bool   committed = false;
@@ -783,19 +744,13 @@ namespace NinjaTrader.NinjaScript.AddOns
 				var tifStr        = GetString(obj, "tif");
 				var qtyN          = GetInt(obj, "quantity");
 
-				// Pre-reservation validation — certainly not submitted.
 				if (string.IsNullOrEmpty(clientOrderId)) { SendErrorResponse(id, "place_order missing clientOrderId", "invalid-params"); return; }
 				if (string.IsNullOrEmpty(accountName))   { SendErrorResponse(id, "place_order missing account",       "invalid-params"); return; }
 				if (string.IsNullOrEmpty(symbol))        { SendErrorResponse(id, "place_order missing symbol",        "invalid-params"); return; }
 				if (!qtyN.HasValue || qtyN.Value <= 0)   { SendErrorResponse(id, "place_order quantity must be a positive integer", "invalid-params"); return; }
 				var quantity = qtyN.Value;
 
-				// Check + reserve is atomic under one lock, so two concurrent
-				// messages with the same clientOrderId can't both Submit(): a
-				// completed entry replays the original ack, an in-flight entry is
-				// refused, and only an absent entry gets reserved and proceeds.
-				// submittedOrders is in-memory/per-session — a restart forgets it,
-				// which is fine since the TS side always generates fresh UUIDs.
+				// Check + reserve under one lock so two same-id messages can't both Submit().
 				lock (orderLock)
 				{
 					SubmittedOrder prior;
@@ -818,7 +773,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				}
 				reserved = true;
 
-				// Gate — keystone, fail-closed, re-read fresh every submit.
 				var gate = LoadTradingGate();
 				if (gate == null || !gate.enabled)
 				{
@@ -859,7 +813,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				var instrument = RequireTradable(symbol, id, "place_order");
 				if (instrument == null) return;
 
-				// Round to tick before use; the ack echoes the effective values.
 				limitPrice = RoundToTick(instrument, limitPrice);
 				stopPrice  = RoundToTick(instrument, stopPrice);
 
@@ -869,9 +822,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 					order = account.CreateOrder(
 						instrument, action, orderType, OrderEntry.Automated, tif,
 						quantity, limitPrice, stopPrice,
-						"",              // oco — single order, no OCO link (see HandlePlaceOco)
+						"",              // oco
 						clientOrderId,   // name — correlation + dedupe key (<= 50 chars)
-						Globals.MaxDate, // gtd — non-GTD
+						Globals.MaxDate, // gtd
 						null);           // customOrder
 				}
 				catch (Exception ex) { SendErrorResponse(id, "CreateOrder failed: " + ex.Message, "create-order-failed"); return; }
@@ -884,14 +837,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 					return;
 				}
 
-				// Never auto-remove the reservation past this line. Overwriting it
-				// below with Completed=true also enables idempotent ack replay for
-				// a timed-out-then-retried submit.
 				committed = true;
 
-				// Guarded: an unguarded throw here would skip the Completed=true
-				// overwrite below and strand this id as in-flight forever. Fall
-				// back rather than throw.
+				// A throw here would skip the Completed=true write and strand the id as in-flight.
 				var contract = symbol;
 				try { contract = instrument.FullName ?? symbol; } catch { /* transient — keep symbol */ }
 				string orderId = null;
@@ -914,7 +862,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Unexpected, codeless failure — the TS side treats it as ambiguous.
+				// Codeless failure: the TS side treats it as ambiguous.
 				SendErrorResponse(id, "place_order failed: " + ex.Message);
 			}
 			finally
@@ -940,26 +888,17 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{ "deduped",       deduped },
 			};
 			if (!string.IsNullOrEmpty(orderId)) payload["orderId"] = orderId;
-			// Effective (tick-rounded) prices; 0 = not applicable, key omitted.
 			if (limitPrice > 0) payload["limitPrice"] = limitPrice;
 			if (stopPrice  > 0) payload["stopPrice"]  = stopPrice;
 			SendFireAndForget(Json.Serialize(payload), "order_ack coid=" + clientOrderId + " id=" + id);
 		}
-
-		// order management — same keystone rules as HandlePlaceOrder: gate re-read
-		// fresh per request; risk-ADDING ops (place_oco, change_order) take the
-		// full check (enabled + allow-list + maxQty), risk-REDUCING ops take
-		// RiskReducingAllowed only; every price tick-rounded before use and echoed.
 
 		private void HandlePlaceOco(IDictionary<string, object> obj)
 		{
 			var id = GetString(obj, "id");
 			if (string.IsNullOrEmpty(id)) { Log("place_oco missing id; dropping"); return; }
 
-			// BOTH leg names reserved/released as one unit. reserved: placeholders
-			// inserted for both. committed: Submit() succeeded, reservations become
-			// replayable. ambiguous: Submit() threw, keep reservations so a same-id
-			// retry is refused. finally releases both only when none of these hold.
+			// Both leg names are reserved and released as one unit.
 			string stopClientOrderId   = null;
 			string targetClientOrderId = null;
 			bool   reserved  = false;
@@ -979,7 +918,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				var stopPrice   = GetDouble(obj, "stopPrice");
 				var limitPrice  = GetDouble(obj, "limitPrice");
 
-				// Pre-reservation validation — certainly not submitted.
 				if (string.IsNullOrEmpty(accountName))         { SendErrorResponse(id, "place_oco missing account",             "invalid-params"); return; }
 				if (string.IsNullOrEmpty(symbol))              { SendErrorResponse(id, "place_oco missing symbol",              "invalid-params"); return; }
 				if (string.IsNullOrEmpty(ocoId))               { SendErrorResponse(id, "place_oco missing ocoId",               "invalid-params"); return; }
@@ -991,7 +929,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				// Stop-vs-limit side correctness is NOT checked — NT8/broker owns that.
 				var quantity = qtyN.Value;
 
-				// Check + reserve BOTH leg names atomically under one lock.
 				lock (orderLock)
 				{
 					SubmittedOrder priorStop, priorTarget;
@@ -1008,8 +945,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					}
 					if (hasStop && hasTarget)
 					{
-						// Both leg names reserved but not both Completed: this pair is
-						// still in flight. Refuse — never fire a second pair.
 						Log("place_oco dedup: pair " + stopClientOrderId + "/" + targetClientOrderId + " is in flight; refusing concurrent resubmit");
 						SendErrorResponse(id,
 							"OCO pair '" + ocoId + "' is currently in flight — do not resubmit; check again shortly",
@@ -1018,8 +953,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					}
 					if (hasStop || hasTarget)
 					{
-						// Exactly ONE leg name exists — a genuine orphan (a live pair is
-						// always submitted atomically). Server's oco-partial recovers.
+						// A lone leg is an orphan: pairs are always submitted atomically.
 						Log("place_oco dedup: leg name collision for " + (hasStop ? stopClientOrderId : targetClientOrderId) + "; refusing");
 						SendErrorResponse(id,
 							"an order named '" + (hasStop ? stopClientOrderId : targetClientOrderId)
@@ -1032,7 +966,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				}
 				reserved = true;
 
-				// Gate — keystone, fail-closed, FULL check (a triggered exit on a flat account opens a position).
+				// Full gate: a triggered exit on a flat account opens a position.
 				var gate = LoadTradingGate();
 				if (gate == null || !gate.enabled)
 				{
@@ -1067,8 +1001,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				stopPrice  = RoundToTick(instrument, stopPrice);
 				limitPrice = RoundToTick(instrument, limitPrice);
 
-				// Create BOTH legs before any Submit; a throw leaves nothing
-				// submitted (unsubmitted orders carry no NT8 state), finally releases.
+				// Both legs are created before Submit, so a throw here leaves nothing submitted.
 				Order stopOrder, targetOrder;
 				try
 				{
@@ -1076,7 +1009,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 						instrument, action, OrderType.StopMarket, OrderEntry.Automated, tif,
 						quantity, 0, stopPrice,
 						ocoId,               // oco — NT8 links the pair on this id
-						stopClientOrderId,   // name — correlation + dedupe key
+						stopClientOrderId,   // name
 						Globals.MaxDate, null);
 					targetOrder = account.CreateOrder(
 						instrument, action, OrderType.Limit, OrderEntry.Automated, tif,
@@ -1096,10 +1029,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 					return;
 				}
 
-				// Never auto-remove the reservations past this line.
 				committed = true;
 
-				// Guarded field reads, same rationale as HandlePlaceOrder.
 				var contract = symbol;
 				try { contract = instrument.FullName ?? symbol; } catch { /* transient — keep symbol */ }
 				string stopOrderId = null, targetOrderId = null;
@@ -1133,7 +1064,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Unexpected, codeless failure — the TS side treats it as ambiguous.
 				SendErrorResponse(id, "place_oco failed: " + ex.Message);
 			}
 			finally
@@ -1177,7 +1107,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{ "target",   target },
 				{ "deduped",  deduped },
 			};
-			// Effective (tick-rounded) prices; 0 = unknown (old entry), omitted.
 			if (stopPrice > 0)  payload["stopPrice"]  = stopPrice;
 			if (limitPrice > 0) payload["limitPrice"] = limitPrice;
 			SendFireAndForget(Json.Serialize(payload), "oco_ack oco=" + ocoId + " id=" + id);
@@ -1214,7 +1143,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				var terminalState = TerminalStateOf(order);
 				if (terminalState != null)
 				{
-					// Carries the state so the caller learns Filled vs Cancelled.
 					SendErrorResponse(id, "order '" + clientOrderId + "' is already in terminal state " + terminalState, "already-terminal");
 					return;
 				}
@@ -1245,7 +1173,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// Terminal-state name, or null when still working (or unreadable).
 		private static string TerminalStateOf(Order order)
 		{
 			try
@@ -1281,7 +1208,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				var instrument = ResolveInstrument(symbol);
 				if (instrument == null) { SendErrorResponse(id, "could not resolve instrument for symbol: " + symbol, "instrument-not-found"); return; }
 
-				// Bare symbol: every exposed contract of the master. Explicit name: exact.
 				var targets  = IsFullContractName(symbol)
 					? new List<Instrument> { instrument }
 					: ExposureOfMaster(account, symbol, instrument);
@@ -1354,14 +1280,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 				var instrument = ResolveInstrument(symbol);
 				if (instrument == null) { SendErrorResponse(id, "could not resolve instrument for symbol: " + symbol, "instrument-not-found"); return; }
 
-				// Bare symbol: every exposed contract of the master. Explicit name: exact.
 				var targets  = IsFullContractName(symbol)
 					? new List<Instrument> { instrument }
 					: ExposureOfMaster(account, symbol, instrument);
 				var contract = DescribeTargets(targets, symbol);
 
-				// Cancels every working order AND closes the position at market —
-				// including manually placed orders.
+				// Cancels all working orders, manual ones too, and closes the position at market.
 				try { account.Flatten(targets.ToArray()); }
 				catch (Exception ex) { SendErrorResponse(id, "Flatten failed: " + ex.Message, "flatten-failed"); return; }
 
@@ -1401,7 +1325,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				}
 				if (qtyN.HasValue && qtyN.Value <= 0) { SendErrorResponse(id, "change_order quantity must be a positive integer", "invalid-params"); return; }
 
-				// Gate — FULL check: a raised qty or widened stop adds risk.
+				// Full gate: a raised qty or widened stop adds risk.
 				var gate = LoadTradingGate();
 				if (gate == null || !gate.enabled)
 				{
@@ -1432,7 +1356,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					return;
 				}
 
-				// Read current values once, guarded — they seed unchanged fields.
 				int curQty; double curLimit, curStop; Instrument inst;
 				try
 				{
@@ -1443,7 +1366,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				}
 				catch (Exception ex) { SendErrorResponse(id, "could not read working order state: " + ex.Message, "state-read-failed"); return; }
 
-				// Keystone qty check against the EFFECTIVE post-change quantity.
 				var effQty = qtyN.HasValue ? qtyN.Value : curQty;
 				if (effQty > gate.maxQty)
 				{
@@ -1452,8 +1374,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					return;
 				}
 
-				// Stage ALL THREE, unchanged fields to current values (documented
-				// safe pattern for Account.Change), new prices tick-rounded.
+				// Set all three *Changed fields, the documented safe pattern for Account.Change.
 				var effLimit = newLimit > 0 ? RoundToTick(inst, newLimit) : curLimit;
 				var effStop  = newStop  > 0 ? RoundToTick(inst, newStop)  : curStop;
 				try
@@ -1482,7 +1403,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{ "quantity",      effQty },
 				};
 				if (!string.IsNullOrEmpty(orderId)) payload["orderId"] = orderId;
-				// Effective values; 0 = not applicable to this order type.
+				// 0 = not applicable to this order type.
 				if (effLimit > 0) payload["limitPrice"] = effLimit;
 				if (effStop  > 0) payload["stopPrice"]  = effStop;
 				SendFireAndForget(Json.Serialize(payload), "change_ack coid=" + clientOrderId + " id=" + id);

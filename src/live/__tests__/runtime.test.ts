@@ -6,6 +6,7 @@ import { join } from "path";
 import { initializeSchema } from "../../db/schema.js";
 import { createLiveFeedRuntime, type LiveFeedRuntimeDeps } from "../runtime.js";
 import { MCP_SOURCE } from "../registry.js";
+import { NT8_ZONE_CAP } from "../../bridge/caps.js";
 import type {
   BarCloseMessage,
   HelloMessage,
@@ -146,13 +147,14 @@ describe("bar_close flow", () => {
 });
 
 describe("hello handling", () => {
-  it("warns on a non-Eastern timezone and stays quiet on Eastern", async () => {
+  it("warns only when an Eastern-assuming AddOn meets a non-Eastern NT8", async () => {
     const onWarn = vi.fn();
     const { runtime } = makeRuntime({ onWarn });
     await runtime.handleHello(hello({ timeZone: "Pacific Standard Time" }));
-    expect(onWarn).toHaveBeenCalledWith(expect.stringMatching(/Pacific/));
+    expect(onWarn).toHaveBeenCalledWith(expect.stringMatching(/Pacific.*recompile/));
     onWarn.mockClear();
     await runtime.handleHello(hello({ timeZone: "Eastern Standard Time" }));
+    await runtime.handleHello(hello({ timeZone: "Pacific Standard Time", caps: [NT8_ZONE_CAP] }));
     expect(onWarn).not.toHaveBeenCalled();
   });
 

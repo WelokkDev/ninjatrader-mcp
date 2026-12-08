@@ -16,6 +16,7 @@ import { expectedRawGrid } from "../core/cache/purge.js";
 import { ensureCached } from "../core/cache/fill.js";
 import { isValidCandle } from "../bridge/ingest.js";
 import type { EnsureBarsSummary, ResolutionSummary } from "../bridge/consumer.js";
+import { staleZoneError } from "../bridge/caps.js";
 import { isInboundType } from "../bridge/protocol.js";
 import type {
   BarCloseMessage,
@@ -135,13 +136,8 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
   };
 
   const handleHello = async (msg: HelloMessage): Promise<void> => {
-    if (msg.timeZone && !/eastern/i.test(msg.timeZone)) {
-      warn(
-        `[live-feed] NT8 reports timezone "${msg.timeZone}" but the bridge converts bar times as US Eastern — ` +
-          `cached stamps for live bars will be shifted. Set NT8's timezone to Eastern (Tools → Options → General) ` +
-          `or fix the conversion in mcp-bridge.cs before trusting live data.`,
-      );
-    }
+    const staleZone = staleZoneError(msg.caps, msg.timeZone);
+    if (staleZone) warn(`[live-feed] bar requests will be refused until the AddOn is updated: ${staleZone}`);
 
     const replay = await registry.replayAll();
     if (replay.replayed + replay.failed > 0) {

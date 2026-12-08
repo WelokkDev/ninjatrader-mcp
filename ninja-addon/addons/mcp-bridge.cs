@@ -15,12 +15,7 @@ using NinjaTrader.Data;
 using NinjaTrader.NinjaScript;
 #endregion
 
-// AddOn lifecycle: opens a single ClientWebSocket to the MCP bridge, sends
-// hello/heartbeat, parses inbound draw_zone/clear_zones, and re-emits them
-// via static events. Companion indicator (McpBridgeRenderer) subscribes to
-// those events and performs the actual chart drawing — an AddOn cannot
-// render Draw.Rectangle itself because it has no chart context.
-//
+// An AddOn has no chart context, so McpBridgeRenderer draws what the static events carry.
 // McpBridge is one partial class across every mcp-bridge*.cs file. Copy them
 // all into AddOns\ together: a stale part still compiles.
 namespace NinjaTrader.NinjaScript.AddOns
@@ -31,18 +26,16 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public string    Symbol;
 		public double    Proximal;
 		public double    Distal;
-		// Pre-converted to chart time (ET, DateTimeKind.Unspecified) by the AddOn
-		// so the renderer doesn't need to know about timezones. Null = unspecified;
-		// the renderer applies its bar-anchor fallback.
+		// Already in NT8's zone, DateTimeKind.Unspecified. Null = renderer's bar-anchor fallback.
 		public DateTime? FromTime;
 		public DateTime? ToTime;
 	}
 
 	public class ClearZonesCommand
 	{
-		public string       Symbol; // null/empty = apply to every chart
-		public string       Id;     // single-id form (legacy)
-		public List<string> Ids;    // batch form; takes priority over Id when present
+		public string       Symbol; // null/empty = every chart
+		public string       Id;
+		public List<string> Ids;    // takes priority over Id when present
 	}
 
 	public class DrawCommand
@@ -53,8 +46,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public double    Proximal;  // rectangle
 		public double    Distal;    // rectangle
 		public double    Price;     // hline / text y
-		public string    Text;      // text content
-		public DateTime? FromTime;  // rectangle / hline / riskreward entry x (null => bar-anchor fallback)
+		public string    Text;      // text
+		public DateTime? FromTime;  // rectangle / hline / riskreward entry x (null => bar anchor)
 		public DateTime? ToTime;    // rectangle / hline / riskreward end x   (null => current bar)
 		public DateTime? AtTime;    // vline / text x
 		public string    Color;     // style "#rrggbb" (null => default)
@@ -68,8 +61,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public double    Ratio;
 	}
 
-	// One retained drawing in the AddOn's persistence store. Exactly one of
-	// Zone/Draw is non-null (legacy draw_zone vs generic draw).
+	// Exactly one of Zone (legacy draw_zone) and Draw (generic draw) is non-null.
 	public class StoredDraw
 	{
 		public string          Id;
@@ -77,8 +69,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public DrawCommand     Draw;
 	}
 
-	// One reply to a SendClientRequest call. Deliberately vocabulary-free: the
-	// bridge routes it back by Id and knows nothing about what Kind means.
 	public class ClientResponse
 	{
 		public string Id;
@@ -100,19 +90,15 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public  static event Action<DrawZoneCommand>  DrawZoneReceived;
 		public  static event Action<DrawCommand>      DrawReceived;
 		public  static event Action<ClearZonesCommand> ClearZonesReceived;
-		// Replies to SendClientRequest. Every subscriber sees every response —
-		// filter on ClientResponse.Id (the value SendClientRequest returned) or
-		// on Kind, exactly as the draw events filter on Symbol.
+		// Every subscriber sees every response: filter on Id (SendClientRequest's return) or Kind.
 		public  static event Action<ClientResponse>   ClientResponseReceived;
 
-		// Server-connection edges for companion NinjaScripts
 		public  static event Action<bool>             ServerConnectionChanged;
 
 		private volatile bool serverConnected;
 		public  bool IsServerConnected { get { return serverConnected; } }
 
-		// MaxJsonLength defaults to 2 MB and throws past it; a dense 1s session-day
-		// (up to ~8 MB) blows through that. Raised well clear of the 100 MB ws cap.
+		// MaxJsonLength defaults to 2 MB and throws past it; a dense 1s session-day exceeds that.
 		private static readonly JavaScriptSerializer Json =
 			new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
 
@@ -122,12 +108,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private readonly ConcurrentDictionary<string, byte> registeredSymbols
 			= new ConcurrentDictionary<string, byte>();
 
-		// Authoritative store of active drawings, keyed by symbol.
+		// On the AddOn because it outlives chart reloads: the renderer replays from here.
 		private readonly Dictionary<string, List<StoredDraw>> drawStore
 			= new Dictionary<string, List<StoredDraw>>(StringComparer.Ordinal);
 		private readonly object drawStoreLock = new object();
 
-		// Indicators register here so the AddOn can include them in `hello`.
 		public void RegisterSymbol(string symbol)
 		{
 			if (string.IsNullOrEmpty(symbol)) return;
@@ -143,15 +128,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 			Log("indicator unregistered symbol: " + symbol);
 		}
 
-		// Companion-NinjaScript request seam. A private indicator hands over an
-		// opaque kind + payload; this forwards it and the server's reply comes
-		// back on ClientResponseReceived, correlated by the returned id.
-		//
-		// The AddOn deliberately understands NEITHER argument: no kind is
-		// enumerated here and no payload key is inspected, so a companion can
-		// define request types without any of its vocabulary landing in the
-		// public bridge. Returns null when the socket is down — callers must
-		// treat that as "ask again later", not as a silent success.
+		// Deliberately opaque: kind and payload are never inspected, so a private companion's
+		// vocabulary stays out of the public bridge. Null = not sent; ask again later.
 		public string SendClientRequest(string kind, IDictionary<string, object> payload)
 		{
 			if (string.IsNullOrEmpty(kind))
@@ -181,9 +159,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			catch (Exception ex)
 			{
-				// Serialization is the realistic failure here (a payload value
-				// JavaScriptSerializer can't handle). Fail closed with null so
-				// the caller doesn't wait on a reply that will never come.
 				Log("SendClientRequest(" + kind + ") failed: " + ex.Message);
 				return null;
 			}
@@ -201,9 +176,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			catch (Exception ex) { Log("ServerConnectionChanged subscriber failed: " + ex.Message); }
 		}
 
-		// draw persistence store — retained on the AddOn (which outlives chart
-		// reloads) so the renderer can replay after a series/timeframe re-create.
-
 		private void StoreUpsert(string symbol, StoredDraw entry)
 		{
 			if (string.IsNullOrEmpty(symbol) || entry == null || string.IsNullOrEmpty(entry.Id)) return;
@@ -215,7 +187,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					list = new List<StoredDraw>();
 					drawStore[symbol] = list;
 				}
-				// Same id => replace in place (latest geometry wins); else append.
 				for (int i = 0; i < list.Count; i++)
 				{
 					if (list[i].Id == entry.Id) { list[i] = entry; return; }
@@ -228,7 +199,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 		{
 			lock (drawStoreLock)
 			{
-				// Empty symbol = every symbol (mirrors the "all charts" clear semantics).
 				var symbols = string.IsNullOrEmpty(symbol)
 					? new List<string>(drawStore.Keys)
 					: new List<string> { symbol };
@@ -300,8 +270,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// After a feed reconnect, BarsRequests can silently stop updating —
-		// dispose and recreate every live sub when a provider reconnects.
+		// BarsRequests can silently stop updating after a feed reconnect; recreate the live subs.
 		private void OnConnectionStatusUpdate(object sender, ConnectionStatusEventArgs connectionStatusUpdate)
 		{
 			try { NoteConnectionError(connectionStatusUpdate); }
@@ -325,7 +294,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					Task.Run(() =>
 					{
 						RecreateAllLiveSubs();
-						// Reconnect can add accounts / drop events — rewire + re-anchor.
+						// A reconnect can add accounts and drop events.
 						WireAccounts();
 						SendPositionSync("provider reconnect");
 					});
@@ -369,10 +338,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 		}
 
-		// TradingHours startup verification.
-
-		// Log every available NT8 template, then verify each TRADING_HOURS_MAP
-		// value exists. The user cross-references the log and fixes it if wrong.
 		private void LogAvailableTradingHours()
 		{
 			try
@@ -419,8 +384,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				Log("[startup] failed to enumerate TradingHours.All: " + ex.Message);
 			}
 		}
-
-		// main loop
 
 		private async Task RunAsync(CancellationToken ct)
 		{
@@ -487,14 +450,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 			catch (OperationCanceledException) { /* expected */ }
 		}
 
-		// send
-
-		// Write ops advertised in hello `caps` so the server fails fast on deploy
-		// skew (new server, old AddOn) instead of timing out.
+		// Advertised in hello so the server fails fast on deploy skew (new server, old AddOn).
 		private static readonly string[] WriteCaps = new[]
 		{
 			"place_order", "place_oco", "cancel_order", "cancel_all", "flatten", "change_order",
-			"set_indicator_params", "request_ticks.v2", "connect_feed",
+			"set_indicator_params", "request_ticks.v2", "connect_feed", "times.nt8_zone",
 		};
 
 		private async Task SendHelloAsync(ClientWebSocket ws, CancellationToken ct)
@@ -513,23 +473,30 @@ namespace NinjaTrader.NinjaScript.AddOns
 			Log("sent hello (" + instruments.Count + " instruments, " + WriteCaps.Length + " caps)");
 		}
 
-		// Bars are stamped in NT8's configured timezone; the server warns if it
-		// isn't Eastern. Fully reflective so it compiles on any NT8 build.
+		// NT8 stamps bars, drawings, orders and executions in this zone. Reflective so it
+		// compiles on any NT8 build; cached because live bars and chart reads call it per bar.
+		private static System.Reflection.PropertyInfo generalOptionsProp, timeZoneInfoProp;
+
 		private static TimeZoneInfo GetConfiguredTimeZone()
 		{
 			try
 			{
-				var goProp = typeof(Globals).GetProperty("GeneralOptions",
-					System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-				var go = goProp != null ? goProp.GetValue(null, null) : null;
-				if (go != null)
-				{
-					var p = go.GetType().GetProperty("TimeZoneInfo");
-					return p != null ? p.GetValue(go, null) as TimeZoneInfo : null;
-				}
+				if (generalOptionsProp == null)
+					generalOptionsProp = typeof(Globals).GetProperty("GeneralOptions",
+						System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+				var go = generalOptionsProp != null ? generalOptionsProp.GetValue(null, null) : null;
+				if (go == null) return null;
+				if (timeZoneInfoProp == null) timeZoneInfoProp = go.GetType().GetProperty("TimeZoneInfo");
+				return timeZoneInfoProp != null ? timeZoneInfoProp.GetValue(go, null) as TimeZoneInfo : null;
 			}
-			catch (Exception) { /* unreadable */ }
-			return null;
+			catch (Exception) { return null; }
+		}
+
+		private static TimeZoneInfo NtTimeZone()
+		{
+			var tz = GetConfiguredTimeZone();
+			if (tz == null) throw new InvalidOperationException("the time zone in Tools > Options > General is unreadable");
+			return tz;
 		}
 
 		private static string GetConfiguredTimeZoneId()
@@ -538,9 +505,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return tz != null ? tz.Id : "unknown(local:" + TimeZoneInfo.Local.Id + ")";
 		}
 
-		// Push the renderer roster on change so the server's known-instruments list
-		// stays live rather than a connect-time snapshot. Fire-and-forget; roster
-		// changes made while disconnected are covered by the next hello.
+		// Roster changes made while disconnected are covered by the next hello.
 		private void PushRoster()
 		{
 			var instruments = new List<string>(registeredSymbols.Keys);
@@ -582,8 +547,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			finally { sendLock.Release(); }
 		}
-
-		// receive
 
 		private async Task ReadLoopAsync(ClientWebSocket ws, CancellationToken ct)
 		{
@@ -649,8 +612,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return Convert.ToDouble(v);
 		}
 
-		// GetDouble collapses a missing key to 0.0, which is wrong wherever the
-		// key's PRESENCE is the signal — e.g. riskreward's stop/target picking isStop.
+		// For keys whose presence is the signal: GetDouble turns a missing key into 0.0.
 		private static double? GetNullableDouble(IDictionary<string, object> obj, string key)
 		{
 			object v;
@@ -658,8 +620,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			try { return Convert.ToDouble(v); } catch { return null; }
 		}
 
-		// JavaScriptSerializer deserializes JSON arrays as object[] (or ArrayList in
-		// some configurations); accept either and stringify each element.
+		// JavaScriptSerializer yields object[] or ArrayList for JSON arrays; accept either.
 		private static List<string> GetStringArray(IDictionary<string, object> obj, string key)
 		{
 			object v;
@@ -714,8 +675,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 					DateTime? toTime   = null;
 					try
 					{
-						if (fromTs.HasValue) fromTime = UnixSecondsToExchangeTime(fromTs.Value);
-						if (toTs.HasValue)   toTime   = UnixSecondsToExchangeTime(toTs.Value);
+						if (fromTs.HasValue) fromTime = UnixSecondsToNtTime(fromTs.Value);
+						if (toTs.HasValue)   toTime   = UnixSecondsToNtTime(toTs.Value);
 					}
 					catch (Exception ex)
 					{
@@ -756,9 +717,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 					DateTime? fromTime = null, toTime = null, atTime = null;
 					try
 					{
-						if (fromTs.HasValue) fromTime = UnixSecondsToExchangeTime(fromTs.Value);
-						if (toTs.HasValue)   toTime   = UnixSecondsToExchangeTime(toTs.Value);
-						if (ts.HasValue)     atTime   = UnixSecondsToExchangeTime(ts.Value);
+						if (fromTs.HasValue) fromTime = UnixSecondsToNtTime(fromTs.Value);
+						if (toTs.HasValue)   toTime   = UnixSecondsToNtTime(toTs.Value);
+						if (ts.HasValue)     atTime   = UnixSecondsToNtTime(ts.Value);
 					}
 					catch (Exception ex) { Log("draw bad timestamp: " + ex.Message); fromTime = toTime = atTime = null; }
 
@@ -839,8 +800,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					HandleRequestCandles(obj);
 					break;
 
-				// Off the read thread: ResolveInstrument can block for seconds
-				// and would starve heartbeats.
+				// Blocking handlers run off the read thread so they can't stall heartbeats.
 				case "subscribe_bars":
 				{
 					var o = obj;
@@ -859,7 +819,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					HandleResolveInstrument(obj);
 					break;
 
-				// Off the read thread: the account scan and instrument lookup can block.
 				case "request_ticks":
 				{
 					var o = obj;
@@ -895,8 +854,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					HandleRequestSetIndicatorParams(obj);
 					break;
 
-				// Off the read thread: snapshots enumerate NT collections and
-				// must never starve heartbeats.
 				case "request_positions":
 				{
 					var o = obj;
@@ -918,8 +875,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					break;
 				}
 
-				// Off the read thread: ResolveInstrument can block and Submit
-				// must never stall heartbeats.
 				case "place_order":
 				{
 					var o = obj;
@@ -927,8 +882,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					break;
 				}
 
-				// Off the read thread: NT8 account calls can block and must
-				// never stall heartbeats.
 				case "place_oco":
 				{
 					var o = obj;
@@ -964,7 +917,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					break;
 				}
 
-				// Off the read thread: it waits up to a minute or more for NT8 to connect.
 				case "connect_feed":
 				{
 					var o = obj;
@@ -983,8 +935,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			SendErrorResponse(id, message, null);
 		}
 
-		// `code` is an optional machine-readable classifier (write-path ops only).
-		// Non-order rejections pass null, so the key is omitted on the wire.
 		private void SendErrorResponse(string id, string message, string code)
 		{
 			var payload = new Dictionary<string, object>
@@ -1020,8 +970,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 				}
 			});
 		}
-
-		// logging
 
 		private static void Log(string msg)
 		{
