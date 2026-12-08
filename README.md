@@ -146,10 +146,10 @@ Drawings survive chart reloads: the AddOn retains every draw command per symbol 
 
 | Tool | Summary |
 |---|---|
-| `get_trades` | Return imported live trades in `[from, to]`; ingests from NinjaTrader on demand when the range is empty or `sync: true`. |
-| `sync_trades` | Explicit refresh: ingest NT executions for a range, return `{fetched, inserted}`. Optional per-call `account` override. |
+| `get_trades` | Return imported live trades in `[from, to]`, optionally for one `account`; ingests from NinjaTrader on demand when the range is empty or `sync: true`. Each trade carries `quantity` (peak position) and `filledQuantity` (contracts traded each way, which P&L multiplies by). |
+| `sync_trades` | Explicit refresh: ingest NT executions for a range, return `{fetched, inserted, filled, mismatched}`. Optional per-call `account` override. |
 
-The importer copies `NinjaTrader.sqlite` (plus WAL/SHM) to a temp snapshot, integrity-checks it, and reads via a 4-table join. Trade side comes from `Orders.OrderAction` — fail-closed, never guessed. Executions are FIFO-paired into round trips per (account, symbol) over the **full** execution history, handling scale-ins, partial exits, and position flips; the requested range only filters the paired output. Inserts dedupe on `(source, external_id)`, so re-syncing is idempotent. Only closed round trips are imported (v1).
+The importer copies `NinjaTrader.sqlite` (plus WAL/SHM) to a temp snapshot, integrity-checks it, and reads via a 4-table join. Trade side comes from `Orders.OrderAction` — fail-closed, never guessed. Executions are FIFO-paired into round trips per (account, symbol) over the **full** execution history, handling scale-ins, partial exits, and position flips; the requested range only filters the paired output. Imports dedupe on `(source, external_id)`. A re-sync fills in columns older rows are missing but never overwrites a stored value; a stored row that no longer matches what NT8 reports is left untouched and flagged. Only closed round trips are imported (v1).
 
 ### Order placement & management (default-off)
 

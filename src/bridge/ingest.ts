@@ -22,7 +22,7 @@ import {
 } from "../core/cache/daily.js";
 import type { SessionDay } from "../core/sessions/types.js";
 import type { Candle, Timeframe } from "../core/types.js";
-import { onMessage } from "./index.js";
+import { onMessage, type SentRequest } from "./index.js";
 import { isSimulatedFeed } from "./data-source.js";
 import {
   canonicalContract,
@@ -37,6 +37,7 @@ import {
   replaceUnattestedTwins,
   soleAttestedContract,
 } from "../core/cache/contracts.js";
+import { recordAnsweredDays } from "../core/cache/day-records.js";
 import { UNATTESTED_CONTRACT } from "../db/schema.js";
 import type { BarCloseMessage, CandlesResponseMessage } from "./protocol.js";
 
@@ -81,6 +82,8 @@ export interface IngestOptions {
   // NT8 FullName, per session-DAY: one merged fetch can span a roll and serve
   // a different contract each side of it.
   contractForDay?: (sessionDayLabel: string) => string | null;
+  // NT8 served one contract's own bars (DoNotMerge, or no rollover table).
+  unmerged?: boolean;
 }
 
 export function ingestCandles(
@@ -223,10 +226,13 @@ export function ingestCandles(
       let front = current?.contract ?? null;
       // A fetch is NT8's answer for the day and always wins. A live bar claims
       // only an unclaimed day: its subscription can lag NT8's rollover table.
+      // So does an unmerged fetch of a closed day: it names the bound contract, not the day's front.
+      const decides =
+        mode === "day-refill" && !(opts.unmerged === true && day.endUnix <= nowUnix);
       if (
         rowContract !== UNATTESTED_CONTRACT &&
         front !== rowContract &&
-        (mode === "day-refill" || front === null)
+        (decides || front === null)
       ) {
         const outcome = assignFrontContract(
           database,
@@ -389,7 +395,7 @@ export function ingestCandles(
  * complete instead of refetching from zero.
  */
 export function createCandlesResponseHandler(database: Database = db) {
-  return (msg: CandlesResponseMessage): void => {
+  return (msg: CandlesResponseMessage, request?: SentRequest): void => {
     // Real-data-only cache: reject sim-feed bars before they reach SQLite.
     if (isSimulatedFeed(msg.dataSource)) {
       console.error(
@@ -418,6 +424,7 @@ export function createCandlesResponseHandler(database: Database = db) {
         {
           mode: "day-refill",
           priceBasis: msg.priceBasis,
+          unmerged: notMerged,
           contractForDay: (label) => {
             if (notMerged) return bound;
             const fromTable = contractForLabel(windows, msg.symbol, label);
@@ -468,6 +475,7 @@ export function createCandlesResponseHandler(database: Database = db) {
       console.error(
         `[ingest] candles_response ${msg.symbol} ${msg.timeframe}: inserted=${result.inserted} dropped=${result.dropped} agg=${JSON.stringify(result.aggregated)}`,
       );
+      recordAnswer(database, msg, request);
     } catch (err) {
       const m = err instanceof Error ? err.message : String(err);
       console.error(
@@ -475,6 +483,33 @@ export function createCandlesResponseHandler(database: Database = db) {
       );
     }
   };
+}
+
+function recordAnswer(
+  database: Database,
+  msg: CandlesResponseMessage,
+  request: SentRequest | undefined,
+): void {
+  const { from, to } = request?.payload ?? {};
+  if (request?.type !== "request_candles" || typeof from !== "number" || typeof to !== "number") {
+    return;
+  }
+  // With no data provider connected NT8 answers from its local files alone, so
+  // an empty day in that answer says nothing about the market.
+  if ((msg.dataSource ?? "").trim() === "") return;
+  try {
+    recordAnsweredDays(database, {
+      symbol: msg.symbol,
+      timeframe: msg.timeframe as Timeframe,
+      from,
+      to,
+      answeredAt: Math.floor(Date.now() / 1000),
+      dataSource: msg.dataSource,
+    });
+  } catch (err) {
+    const m = err instanceof Error ? err.message : String(err);
+    console.error(`[ingest] day record for ${msg.symbol} ${msg.timeframe} not written: ${m}`);
+  }
 }
 
 export function registerCandlesResponseHandler(): void {

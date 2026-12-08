@@ -1,11 +1,11 @@
 import { loadOrCreateToken } from "./auth.js";
-import { ConnectionManager, type ConnectionStatus } from "./connection.js";
+import { ConnectionManager, type ConnectionStatus, type SentRequest } from "./connection.js";
 import { startServer, DEFAULT_PORT, DEFAULT_HOST, type BridgeServer } from "./server.js";
 import { envSetting } from "../core/env-local.js";
 import type { AddonCaps } from "./caps.js";
 import type { InboundMessage, OutboundMessage } from "./protocol.js";
 
-export { BridgeRequestError, type BridgeErrorKind } from "./connection.js";
+export { BridgeRequestError, type BridgeErrorKind, type SentRequest } from "./connection.js";
 export { capsError, PRE_CAPS_ADDON_CAPS, type AddonCaps } from "./caps.js";
 
 let server: BridgeServer | null = null;
@@ -74,7 +74,7 @@ export function getAddonCaps(): AddonCaps {
 
 export function onMessage<T extends InboundMessage["type"]>(
   type: T,
-  handler: (message: Extract<InboundMessage, { type: T }>) => void,
+  handler: (message: Extract<InboundMessage, { type: T }>, request?: SentRequest) => void,
 ): void {
   connections.onMessage(type, handler);
 }

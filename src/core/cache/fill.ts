@@ -13,6 +13,7 @@ import {
   type ValidationResult,
 } from "./validator.js";
 import { expectedRawGrid, purgeOffGridRawRows } from "./purge.js";
+import { answeredWhole, CLOSE_SETTLE_SECS } from "./day-records.js";
 import { frontContractFor, servesMixedContracts, soleAttestedContract } from "./contracts.js";
 import { UNATTESTED_CONTRACT } from "../../db/schema.js";
 import { recomputeDerivedForSessionDay } from "./derived.js";
@@ -203,6 +204,8 @@ export interface EnsureCachedResult {
   // True iff a fetch this call was served by (and rejected for) the Simulated
   // Data Feed, so nothing was cached. get_candles surfaces it as a warning.
   simFeedRejected: boolean;
+  // True when 1d bars were asked for, which can rewrite days as any fetch can.
+  dailyRequested: boolean;
   refusedWindows?: number;
 }
 
@@ -223,8 +226,42 @@ export async function fetchMissingDailyBars(
       !isImportedSource(sessionDaySource(db, symbol, day, timeframe)) &&
       validateSessionDay(db, symbol, day, timeframe, nowUnix).needsDailyBar,
   );
+  await requestDailyBars(symbol, waiting, template, request, through);
+}
+
+/**
+ * Asks for the 1d bar of each settled day NT8 has not answered for whole.
+ * Best-effort; true when a request went out.
+ */
+export async function fetchUnrecordedDailyBars(
+  db: Database,
+  symbol: string,
+  days: SessionDay[],
+  timeframe: Timeframe,
+  template: SessionTemplate,
+  request: EnsureCachedDeps["request"],
+  nowUnix: number,
+  through?: number,
+): Promise<boolean> {
+  const waiting = days.filter(
+    (day) =>
+      day.endUnix + CLOSE_SETTLE_SECS <= nowUnix &&
+      !answeredWhole(db, symbol, "1d", day) &&
+      !isImportedSource(sessionDaySource(db, symbol, day, timeframe)),
+  );
+  await requestDailyBars(symbol, waiting, template, request, through);
+  return waiting.length > 0;
+}
+
+async function requestDailyBars(
+  symbol: string,
+  days: SessionDay[],
+  template: SessionTemplate,
+  request: EnsureCachedDeps["request"],
+  through?: number,
+): Promise<void> {
   const windows = planFetchWindows(
-    waiting.map((day) => ({ day, class: "empty" as const })),
+    days.map((day) => ({ day, class: "empty" as const })),
     "1d",
   );
   for (const window of windows) {
@@ -301,11 +338,10 @@ export async function ensureCached(
     errors: [],
     bridgeDisconnected: false,
     simFeedRejected: false,
+    dailyRequested: false,
   };
 
-  if (windows.length === 0) return result;
-
-  if (!deps.isConnected()) {
+  if (windows.length > 0 && !deps.isConnected()) {
     result.bridgeDisconnected = true;
     for (const w of windows) {
       result.windowsFailed++;
@@ -321,6 +357,13 @@ export async function ensureCached(
     result.refusedWindows = windows.length;
     return result;
   }
+
+  if (rawTimeframe !== "1d" && deps.isConnected()) {
+    result.dailyRequested = await fetchUnrecordedDailyBars(
+      db, symbol, days, rawTimeframe, template, deps.request, nowUnix,
+    );
+  }
+  if (windows.length === 0) return result;
 
   const fetchedWindows: FetchWindow[] = [];
   for (const window of windows) {

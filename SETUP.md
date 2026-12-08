@@ -404,12 +404,18 @@ a typo returns zero trades **silently**.
 copy and never opens the live file.
 
 **Verify with `sync_trades`** (`from`, `to` as unix seconds), not `get_trades` —
-it always attempts an ingest, returns the diagnostic `{fetched, inserted}`, and
-surfaces errors directly instead of swallowing them. Reading the result:
+it always attempts an ingest, returns the diagnostic
+`{fetched, inserted, filled, mismatched}`, and surfaces errors directly instead
+of swallowing them. Reading the result:
 
 - `fetched > 0, inserted > 0` — the whole chain works.
-- `inserted: 0` on a **re-run** is correct. Inserts dedupe on
+- `inserted: 0` on a **re-run** is correct. Imports dedupe on
   `(source, external_id)`, so re-syncing is idempotent.
+- `filled > 0` — older rows got columns they were missing (quantity, filled
+  quantity, commission, account). A stored value is never overwritten.
+- `mismatched > 0` — that many stored trades differ from what NT8 reports now
+  and were left untouched; the result's `warning` says so. Usually rows from an
+  older pairing, or whose fills NT8 no longer holds.
 - `fetched > 0, inserted: 0` on a **first** run usually means the range held only
   open positions — only closed round trips are imported.
 - `fetched: 0` with a configured `account` — check the name's spelling in NT8.

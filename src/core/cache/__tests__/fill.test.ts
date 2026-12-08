@@ -12,6 +12,7 @@ import {
   type EnsureCachedDeps,
 } from "../fill.js";
 import { expectedCloseStamps } from "../validator.js";
+import { CLOSE_SETTLE_SECS, recordAnsweredDays } from "../day-records.js";
 import { CME_FX_FUTURES_ETH, CME_US_INDEX_FUTURES_ETH } from "../../sessions/templates.js";
 import type { Timeframe } from "../../types.js";
 
@@ -27,6 +28,10 @@ const DAYS = [
 
 // A "now" long after the range so no day classifies in_progress.
 const NOW = unix(2026, 6, 1, 0);
+
+// A connected fill also asks for the range's 1d bars; most tests here watch the requested timeframe.
+const intradayCalls = (request: { mock: { calls: unknown[][] } }) =>
+  request.mock.calls.filter((c) => (c[1] as { timeframe?: string }).timeframe !== "1d");
 
 function classify(classes: Array<DayClassification["class"]>): DayClassification[] {
   return classes.map((cls, i) => ({ day: DAYS[i], class: cls }));
@@ -140,7 +145,7 @@ describe("ensureCached fetch loop", () => {
     );
     const result = await harness(request)();
     expect(result.windowsFetched).toBe(3);
-    expect(request).toHaveBeenCalledTimes(3);
+    expect(intradayCalls(request)).toHaveLength(3);
     for (const call of request.mock.calls) {
       expect(call[0]).toBe("request_candles");
       expect(call[2]).toBe(CANDLE_FETCH_TIMEOUT_MS);
@@ -181,6 +186,9 @@ describe("ensureCached fetch loop", () => {
         const to = payload.to as number;
         if (payload.timeframe === "1d") {
           for (const d of DAYS) if (d.endUnix > from && d.endUnix <= to) bar.run("1d", d.endUnix, 880);
+          recordAnsweredDays(db, {
+            symbol: "M6E", timeframe: "1d", from, to, answeredAt: NOW, dataSource: "Rithmic",
+          });
         } else {
           expectedCloseStamps({ startUnix: from, endUnix: to }, "15m").forEach((t, i) => {
             if (![0, 1, 2, 40].includes(i)) bar.run("15m", t, 10);
@@ -197,12 +205,12 @@ describe("ensureCached fetch loop", () => {
     const timeframesOf = (request: ReturnType<typeof thinFake>) =>
       request.mock.calls.map((c) => c[1].timeframe);
 
-    it("is fetched after the day's own bars", async () => {
+    it("is fetched once, and the day then verifies against it", async () => {
       const db = new Database(":memory:");
       initializeSchema(db);
       const request = thinFake(db);
       await fetchThinDay(db, request);
-      expect(timeframesOf(request)).toEqual(["15m", "1d"]);
+      expect(timeframesOf(request)).toEqual(["1d", "15m"]);
       expect(classifySessionDay(db, "M6E", DAYS[0], "15m", NOW)).toBe("complete");
     });
 
@@ -232,10 +240,77 @@ describe("ensureCached fetch loop", () => {
       expect(request).not.toHaveBeenCalled();
     });
 
-    it("is never requested for an instrument judged by its bars", async () => {
-      const request = vi.fn(async (_type: string, _payload: Record<string, unknown>) => ({}));
-      await harness(request)();
+    // NT8 answering a 1d request with no bar to give; `record` stands in for the response handler.
+    function barless(db: Database.Database, record: boolean) {
+      return vi.fn(async (_type: string, payload: Record<string, unknown>) => {
+        if (record && payload.timeframe === "1d") {
+          recordAnsweredDays(db, {
+            symbol: "NQ",
+            timeframe: "1d",
+            from: payload.from as number,
+            to: payload.to as number,
+            answeredAt: NOW,
+            dataSource: "Rithmic",
+          });
+        }
+        return {};
+      });
+    }
+    const fetchRange = (
+      db: Database.Database,
+      request: EnsureCachedDeps["request"],
+      nowUnix = NOW,
+    ) =>
+      ensureCached(
+        db, "NQ", DAYS[0].startUnix, DAYS[2].endUnix, "5m", CME_US_INDEX_FUTURES_ETH,
+        { isConnected: () => true, request }, nowUnix,
+      );
+
+    it("is asked for in one request for an instrument judged by its bars", async () => {
+      const db = new Database(":memory:");
+      initializeSchema(db);
+      const request = barless(db, true);
+      const result = await fetchRange(db, request);
+      expect(result.dailyRequested).toBe(true);
+      expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["1d", "5m", "5m", "5m"]);
+      expect(request.mock.calls[0][1]).toMatchObject({
+        from: DAYS[0].startUnix,
+        to: DAYS[2].endUnix,
+      });
+    });
+
+    it("is not asked for again once NT8 has answered, bar or no bar", async () => {
+      const db = new Database(":memory:");
+      initializeSchema(db);
+      const request = barless(db, true);
+      await fetchRange(db, request);
+      request.mockClear();
+      const result = await fetchRange(db, request);
+      expect(result.dailyRequested).toBe(false);
       expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["5m", "5m", "5m"]);
+    });
+
+    it("is asked for once a read while no answer is on record", async () => {
+      const db = new Database(":memory:");
+      initializeSchema(db);
+      const request = barless(db, false);
+      await fetchRange(db, request);
+      expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["1d", "5m", "5m", "5m"]);
+      request.mockClear();
+      await fetchRange(db, request);
+      expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["1d", "5m", "5m", "5m"]);
+    });
+
+    it("leaves out a day whose close has not settled", async () => {
+      const db = new Database(":memory:");
+      initializeSchema(db);
+      const request = barless(db, true);
+      await fetchRange(db, request, DAYS[2].endUnix + CLOSE_SETTLE_SECS - 1);
+      expect(request.mock.calls[0][1]).toMatchObject({
+        timeframe: "1d",
+        from: DAYS[0].startUnix,
+        to: DAYS[1].endUnix,
+      });
     });
   });
 
@@ -435,7 +510,7 @@ describe("ensureCached window budget", () => {
   it("runs a plan within the budget", async () => {
     const { request, run } = coldRange(true, 3);
     const result = await run();
-    expect(request).toHaveBeenCalledTimes(3);
+    expect(intradayCalls(request)).toHaveLength(3);
     expect(result.refusedWindows).toBeUndefined();
   });
 

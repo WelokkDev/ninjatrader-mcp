@@ -230,7 +230,8 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
     const noFetchAttempted =
       fillResult.windowsFetched === 0 &&
       fillResult.windowsFailed === 0 &&
-      !fillResult.simFeedRejected;
+      !fillResult.simFeedRejected &&
+      !fillResult.dailyRequested;
     for (const c of noFetchAttempted ? fillResult.classifications : []) {
       if (c.class === "complete" && c.validation) settledAtRaw.set(c.day.label, c.validation);
     }

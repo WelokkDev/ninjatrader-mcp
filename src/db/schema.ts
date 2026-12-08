@@ -162,6 +162,30 @@ export function initializeSchema(db: Database.Database): void {
       PRIMARY KEY (template, date)
     );
 
+    -- Per (symbol, raw timeframe, session-day): NT8's last answer covering the
+    -- whole day after its close, and what the cache served once it was ingested.
+    CREATE TABLE IF NOT EXISTS day_records (
+      symbol       TEXT    NOT NULL,
+      timeframe    TEXT    NOT NULL,
+      session_day  TEXT    NOT NULL,
+      answered_at  INTEGER,
+      request_from INTEGER,
+      request_to   INTEGER,
+      contract     TEXT    NOT NULL DEFAULT '',   -- the day's front contract at that moment
+      data_source  TEXT,
+      day_start    INTEGER NOT NULL,
+      day_end      INTEGER NOT NULL,
+      bars         INTEGER NOT NULL,
+      volume       REAL    NOT NULL,
+      high         REAL,
+      low          REAL,
+      first_ts     INTEGER,
+      last_ts      INTEGER,
+      gap_secs     INTEGER NOT NULL,   -- longest stretch of the session with no bar
+      gap_from     INTEGER NOT NULL,   -- the stamp that stretch starts after
+      PRIMARY KEY (symbol, timeframe, session_day)
+    );
+
     -- Operator-desired live subscriptions (consumer interests are ephemeral).
     -- Replayed to the AddOn on startup and every hello.
     CREATE TABLE IF NOT EXISTS live_subscriptions (

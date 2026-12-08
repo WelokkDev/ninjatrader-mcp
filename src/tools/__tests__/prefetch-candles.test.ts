@@ -32,6 +32,8 @@ function seed15m(db: Database.Database, day: { startUnix: number; endUnix: numbe
 
 function healingRequest(db: Database.Database): BridgeRequest {
   return async (_type, payload) => {
+    // A job also asks for its days' 1d bars, which bring no 15m rows.
+    if (payload.timeframe === "1d") return {};
     seed15m(db, { startUnix: payload.from as number, endUnix: payload.to as number });
     return {};
   };

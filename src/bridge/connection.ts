@@ -45,7 +45,16 @@ export interface ConnectionStatus {
   pendingRequests: number;
 }
 
-export type MessageHandler = (message: InboundMessage) => void;
+/** What the server sent under the id an inbound message answers. */
+export interface SentRequest {
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+export type MessageHandler = (message: InboundMessage, request?: SentRequest) => void;
+
+// Outlives the request's own timeout, so a late answer can still be matched to its question.
+const SENT_REQUESTS_KEPT = 512;
 
 interface PendingRequest {
   resolve: (value: InboundMessage) => void;
@@ -69,6 +78,7 @@ export class ConnectionManager {
   private active: ActiveConnection | null = null;
   private handlers = new Map<InboundMessage["type"], Set<MessageHandler>>();
   private pending = new Map<string, PendingRequest>();
+  private sent = new Map<string, SentRequest>();
 
   hasActiveConnection(): boolean {
     return this.active !== null;
@@ -109,7 +119,7 @@ export class ConnectionManager {
 
   onMessage<T extends InboundMessage["type"]>(
     type: T,
-    handler: (message: Extract<InboundMessage, { type: T }>) => void,
+    handler: (message: Extract<InboundMessage, { type: T }>, request?: SentRequest) => void,
   ): void {
     let set = this.handlers.get(type);
     if (!set) {
@@ -157,6 +167,10 @@ export class ConnectionManager {
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer, type });
+      this.sent.set(id, { type, payload });
+      if (this.sent.size > SENT_REQUESTS_KEPT) {
+        this.sent.delete(this.sent.keys().next().value as string);
+      }
 
       let sent = false;
       try {
@@ -164,6 +178,7 @@ export class ConnectionManager {
         sent = true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        this.sent.delete(id);
         if (this.pending.delete(id)) {
           clearTimeout(timer);
           reject(
@@ -267,11 +282,12 @@ export class ConnectionManager {
       }
     }
 
+    const request = typeof maybeId === "string" ? this.sent.get(maybeId) : undefined;
     const set = this.handlers.get(msg.type);
     if (set) {
       for (const h of set) {
         try {
-          h(msg);
+          h(msg, request);
         } catch (err) {
           console.error("[bridge] handler error:", err);
         }

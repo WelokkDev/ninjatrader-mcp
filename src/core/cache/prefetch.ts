@@ -9,6 +9,7 @@ import {
   candleFetchTimeoutMs,
   DAILY_FETCH_BATCH_DAYS,
   fetchMissingDailyBars,
+  fetchUnrecordedDailyBars,
   withCandleTimeoutHint,
 } from "./fill.js";
 import { expectedBarCount, mayNeedDailyBar, validateSessionDay } from "./validator.js";
@@ -365,13 +366,17 @@ export class PrefetchManager {
 
     {
       const nowSec = Math.floor(this.nowMs() / 1000);
-      if (wantsDailyBar) {
-        await dailyBarFor(nowSec);
-        if (this.isCancelled(job)) {
-          d.state = "cancelled";
-          this.finalizeIfDone(job);
-          return;
-        }
+      if (wantsDailyBar) await dailyBarFor(nowSec);
+      if (job.rawTimeframe !== "1d" && !this.isCancelled(job)) {
+        await fetchUnrecordedDailyBars(
+          this.deps.db, job.symbol, [freshDay()], job.rawTimeframe, job.template,
+          this.deps.request, nowSec, this.dailyBatchEnd(job, d, nowSec),
+        );
+      }
+      if (this.isCancelled(job)) {
+        d.state = "cancelled";
+        this.finalizeIfDone(job);
+        return;
       }
       if (
         classifySessionDay(this.deps.db, job.symbol, freshDay(), job.rawTimeframe, nowSec) ===

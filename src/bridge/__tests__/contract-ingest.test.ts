@@ -188,6 +188,41 @@ describe("candles_response labels from the table NT8 merged across", () => {
     expect(contractsOf(db, "15m", D11_START, D11_START + 82_800)).toEqual(["NQ 09-26"]);
   });
 
+  it("an unmerged answer leaves a closed day's front where it was, and flags the bars it kept", () => {
+    const db = memDb();
+    const handler = createCandlesResponseHandler(db);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      handler(response({ candles: bars15m(D11_START, 1, 92) })); // the table says NQ 06-26
+      handler(response({ candles: bars15m(D11_START, 1, 92), mergePolicy: "DoNotMerge" }));
+      handler(response({ candles: bars15m(D11_START, 1, 92), rollovers: [] }));
+    } finally {
+      log.mockRestore();
+    }
+    expect(contractsOf(db, "15m", D11_START, D11_START + 82_800)).toEqual(["NQ 06-26"]);
+    expect(contractEventsFor(db, "NQ", "2026-06-11", "2026-06-11")).toEqual([
+      expect.objectContaining({ kind: "off_front", from: "NQ 06-26", to: "NQ 09-26" }),
+    ]);
+  });
+
+  it("an unmerged answer still moves the current session off a contract a live bar claimed", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime((D12_START + 41 * 900) * 1000);
+    try {
+      const db = memDb();
+      createBarCloseHandler(db)({
+        v: 1, type: "bar_close", symbol: "NQ", timeframe: "15m",
+        candle: bars15m(D12_START, 1, 1)[0], contract: "NQ 06-26", dataSource: "My Broker Feed",
+      });
+      createCandlesResponseHandler(db)(
+        response({ candles: bars15m(D12_START, 1, 40), mergePolicy: "DoNotMerge" }),
+      );
+      expect(contractsOf(db, "15m", D12_START, D12_END)).toEqual(["NQ 09-26"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stores NULL when the table could not be read — unattested, never guessed", () => {
     const db = memDb();
     createCandlesResponseHandler(db)(response({ rollovers: undefined }));

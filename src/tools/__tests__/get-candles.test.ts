@@ -28,7 +28,9 @@ function harness(opts: { connected?: boolean } = {}) {
   const handler = createGetCandlesHandler({
     db,
     isConnected: () => opts.connected ?? false,
-    request,
+    // A connected read also asks for the range's 1d bars; `request` sees the rest.
+    request: (type, payload, timeoutMs) =>
+      payload.timeframe === "1d" ? Promise.resolve({}) : request(type, payload, timeoutMs),
   });
   return { db, handler, request };
 }

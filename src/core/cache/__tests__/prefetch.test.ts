@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { initializeSchema } from "../../../db/schema.js";
 import { PrefetchManager, type BridgeRequest } from "../prefetch.js";
 import { recordContractEvent } from "../contracts.js";
+import { recordAnsweredDays } from "../day-records.js";
 import { ingestCandles } from "../../../bridge/ingest.js";
 import { CME_FX_FUTURES_ETH, CME_US_INDEX_FUTURES_ETH } from "../../sessions/templates.js";
 import type { SessionDay } from "../../sessions/types.js";
@@ -66,13 +67,23 @@ function deferredRequest() {
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
-function manager(db: Database.Database, request: BridgeRequest, connected = true) {
+// A job also asks for its days' 1d bars; `manager` hides those so a test's fake sees its own timeframe.
+const intraday =
+  (request: BridgeRequest): BridgeRequest =>
+  (type, payload, timeoutMs) =>
+    payload.timeframe === "1d" ? Promise.resolve({}) : request(type, payload, timeoutMs);
+
+function managerSeeingDaily(db: Database.Database, request: BridgeRequest, connected = true) {
   return new PrefetchManager({
     db,
     isConnected: () => connected,
     request,
     nowMs: makeClock(),
   });
+}
+
+function manager(db: Database.Database, request: BridgeRequest, connected = true) {
+  return managerSeeingDaily(db, intraday(request), connected);
 }
 
 describe("PrefetchManager single-flight scheduling", () => {
@@ -458,6 +469,9 @@ describe("the daily bar a day is verified against", () => {
       const to = payload.to as number;
       if (payload.timeframe === "1d") {
         for (const d of [D1, D2, D3]) if (d.endUnix > from && d.endUnix <= to) bar.run("1d", d.endUnix, 880);
+        recordAnsweredDays(db, {
+          symbol: "M6E", timeframe: "1d", from, to, answeredAt: D3.endUnix + 3600, dataSource: "Rithmic",
+        });
       } else {
         for (let t = from + 900, i = 0; t <= to; t += 900, i++) {
           if (![0, 1, 2, 40].includes(i)) bar.run("15m", t, 10);
@@ -468,10 +482,10 @@ describe("the daily bar a day is verified against", () => {
     return { request, calls };
   }
 
-  it("is fetched once for the whole job, after the first day's own bars", async () => {
+  it("is fetched once for the whole job, ahead of the first day's own bars", async () => {
     const db = memDb();
     const { request, calls } = thinFake(db);
-    const m = manager(db, request);
+    const m = managerSeeingDaily(db, request);
     const res = m.startJob({ symbol: "M6E", rawTimeframe: "15m", days: [D1, D2], template: CME_FX_FUTURES_ETH });
     if ("error" in res) throw new Error(res.error);
     await m.whenSettled(res.job.jobId);
@@ -480,8 +494,37 @@ describe("the daily bar a day is verified against", () => {
       job: { state: "completed", fetched: 2, failed: 0 },
     });
     expect(calls.map((c) => [c.timeframe, c.from, c.to])).toEqual([
-      ["15m", D1.startUnix, D1.endUnix],
       ["1d", D1.startUnix, D2.endUnix],
+      ["15m", D1.startUnix, D1.endUnix],
+      ["15m", D2.startUnix, D2.endUnix],
+    ]);
+  });
+
+  it("is fetched once for a job on an instrument judged by its bars", async () => {
+    const db = memDb();
+    const calls: Array<Record<string, unknown>> = [];
+    const heal = healingRequest(db);
+    const m = managerSeeingDaily(db, async (type, payload, timeoutMs) => {
+      calls.push(payload);
+      if (payload.timeframe !== "1d") return heal(type, payload, timeoutMs);
+      recordAnsweredDays(db, {
+        symbol: "NQ",
+        timeframe: "1d",
+        from: payload.from as number,
+        to: payload.to as number,
+        answeredAt: D3.endUnix + 3600,
+        dataSource: "Rithmic",
+      });
+      return {};
+    });
+    const res = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1, D2], template: TEMPLATE });
+    if ("error" in res) throw new Error(res.error);
+    await m.whenSettled(res.job.jobId);
+
+    expect(m.status(res.job.jobId)).toMatchObject({ job: { state: "completed", fetched: 2 } });
+    expect(calls.map((c) => [c.timeframe, c.from, c.to])).toEqual([
+      ["1d", D1.startUnix, D2.endUnix],
+      ["15m", D1.startUnix, D1.endUnix],
       ["15m", D2.startUnix, D2.endUnix],
     ]);
   });
@@ -496,7 +539,7 @@ describe("the daily bar a day is verified against", () => {
       if (![0, 1, 2, 40].includes(i)) bar.run(t);
     }
     const { request, calls } = deferredRequest();
-    const m = manager(db, request);
+    const m = managerSeeingDaily(db, request);
     const res = m.startJob({ symbol: "M6E", rawTimeframe: "15m", days: [D1], template: CME_FX_FUTURES_ETH });
     if ("error" in res) throw new Error(res.error);
     await flush();
@@ -572,6 +615,7 @@ describe("PrefetchManager fairness across owners", () => {
     const m = manager(db, request);
     m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1, D2], template: TEMPLATE, owner: "mcp:a" });
     m.startJob({ symbol: "ES", rawTimeframe: "15m", days: [D1], template: TEMPLATE, owner: "mcp:b" });
+    await flush();
     calls[0].release();
     await flush();
     m.startJob({ symbol: "ES", rawTimeframe: "15m", days: [D2], template: TEMPLATE, owner: "mcp:b" });

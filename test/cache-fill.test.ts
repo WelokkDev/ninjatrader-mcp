@@ -16,6 +16,12 @@ import type { Timeframe } from "../src/core/types.js";
 
 const NOW_FUTURE = 2_000_000_000;
 
+type Request = (type: string, payload: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
+
+// A connected fill also asks once for the range's 1d bars; these tests watch the requested timeframe.
+const intraday = (handler: Request): Request => async (type, payload, timeoutMs) =>
+  payload.timeframe === "1d" ? { candles: [] } : handler(type, payload, timeoutMs);
+
 function makeDb(): DatabaseType {
   const db = new Database(":memory:");
   initializeSchema(db);
@@ -164,7 +170,7 @@ describe("ensureCached", () => {
       db, "NQ", d1.startUnix, d3.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async () => { requested = true; return { candles: [] }; },
+        request: intraday(async () => { requested = true; return { candles: [] }; }),
       },
       NOW_FUTURE,
     );
@@ -185,10 +191,10 @@ describe("ensureCached", () => {
       db, "NQ", d1.startUnix, d3.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async (_type, payload) => {
-          requests.push(payload as Record<string, unknown>);
+        request: intraday(async (_type, payload) => {
+          requests.push(payload);
           return { candles: [] };
-        },
+        }),
       },
       NOW_FUTURE,
     );
@@ -215,10 +221,10 @@ describe("ensureCached", () => {
       db, "NQ", d1.startUnix, d3.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async (_type, payload) => {
-          requests.push(payload as Record<string, unknown>);
+        request: intraday(async (_type, payload) => {
+          requests.push(payload);
           return { candles: [] };
-        },
+        }),
       },
       NOW_FUTURE,
     );
@@ -237,7 +243,7 @@ describe("ensureCached", () => {
       db, "NQ", d1.startUnix, d2.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => false,
-        request: async () => { requested = true; return { candles: [] }; },
+        request: intraday(async () => { requested = true; return { candles: [] }; }),
       },
       NOW_FUTURE,
     );
@@ -262,10 +268,10 @@ describe("ensureCached", () => {
       db, "NQ", d1.startUnix, d3.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async (_type, payload) => {
-          requests.push(payload as Record<string, unknown>);
+        request: intraday(async (_type, payload) => {
+          requests.push(payload);
           return { candles: [] };
-        },
+        }),
       },
       nowMidD3,
     );
@@ -285,10 +291,10 @@ describe("ensureCached", () => {
       db, "NQ", d1.startUnix, d1.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async (_type, payload) => {
-          requests.push(payload as Record<string, unknown>);
+        request: intraday(async (_type, payload) => {
+          requests.push(payload);
           return { candles: [] };
-        },
+        }),
       },
       NOW_FUTURE,
     );
@@ -337,7 +343,7 @@ describe("calendar-aware ensureCached (holidays + early closes)", () => {
     const requests: unknown[] = [];
     const result = await ensureCached(
       db, "NQ", d1.startUnix, d3.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
-      { isConnected: () => true, request: async (_t, p) => { requests.push(p); return {}; } },
+      { isConnected: () => true, request: intraday(async (_t, p) => { requests.push(p); return {}; }) },
       NOW_FUTURE,
       calFor(db),
     );
@@ -359,7 +365,7 @@ describe("calendar-aware ensureCached (holidays + early closes)", () => {
     let requested = false;
     const result = await ensureCached(
       db, "NQ", d1.startUnix, adjusted.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
-      { isConnected: () => true, request: async () => { requested = true; return {}; } },
+      { isConnected: () => true, request: intraday(async () => { requested = true; return {}; }) },
       NOW_FUTURE,
       cal,
     );
@@ -376,12 +382,12 @@ describe("calendar-aware ensureCached (holidays + early closes)", () => {
       db, "NQ", d1.startUnix, d2.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async () => {
+        request: intraday(async () => {
           requests++;
           seedFull(db, "NQ", "15m", d1);
           seedFull(db, "NQ", "15m", d2);
           return {};
-        },
+        }),
       },
       NOW_FUTURE,
     );
@@ -403,10 +409,10 @@ describe("calendar-aware ensureCached (holidays + early closes)", () => {
       db, "NQ", d2.startUnix, d2.endUnix, "15m", CME_US_INDEX_FUTURES_ETH,
       {
         isConnected: () => true,
-        request: async () => {
+        request: intraday(async () => {
           seedFull(db, "NQ", "15m", { ...d2, endUnix: trimmedEnd });
           return {};
-        },
+        }),
       },
       NOW_FUTURE,
       cal,

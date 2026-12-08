@@ -6,7 +6,7 @@ import { REGISTRY } from "../sessions/registry.js";
 // Intraday period lengths. "1d" has no fixed period — its geometry is the
 // session-day itself (see DAILY_* below), so it is absent by design and every
 // lookup here is guarded by an isDaily() check first.
-const SECONDS_PER_TIMEFRAME: Record<Exclude<Timeframe, "1d">, number> = {
+export const SECONDS_PER_TIMEFRAME: Record<Exclude<Timeframe, "1d">, number> = {
   "1s": 1,
   "5s": 5,
   "15s": 15,

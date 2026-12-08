@@ -1,0 +1,158 @@
+import type { Database } from "better-sqlite3";
+import type { SessionDay } from "../sessions/types.js";
+import type { Timeframe } from "../types.js";
+import { getInstrumentConfig } from "../sessions/registry.js";
+import { loadCalendar } from "../sessions/calendar.js";
+import { sessionDaysOverlapping } from "../sessions/session-day.js";
+import { frontContractFor } from "./contracts.js";
+import { SECONDS_PER_TIMEFRAME } from "./validator.js";
+import { UNATTESTED_CONTRACT } from "../../db/schema.js";
+
+// The provider's last bars of a session can land a little after its close.
+export const CLOSE_SETTLE_SECS = 300;
+
+export interface DayFacts {
+  bars: number;
+  volume: number;
+  high: number | null;
+  low: number | null;
+  firstTs: number | null;
+  lastTs: number | null;
+  /** Longest stretch of the session with no bar; the whole session when it holds none. */
+  gapSecs: number;
+  /** The stamp that stretch starts after: a bar's, or the session open. */
+  gapFrom: number;
+}
+
+export function measureSessionDay(
+  db: Database,
+  symbol: string,
+  timeframe: Timeframe,
+  day: SessionDay,
+): DayFacts {
+  const period =
+    timeframe === "1d" ? day.endUnix - day.startUnix : SECONDS_PER_TIMEFRAME[timeframe];
+  const rows = db
+    .prepare(
+      `SELECT timestamp, high, low, volume FROM candles
+        WHERE symbol = ? AND timeframe = ? AND timestamp > ? AND timestamp <= ?
+        ORDER BY timestamp ASC`,
+    )
+    .raw()
+    .iterate(symbol, timeframe, day.startUnix, day.endUnix) as IterableIterator<
+    [number, number, number, number]
+  >;
+
+  const facts: DayFacts = {
+    bars: 0,
+    volume: 0,
+    high: null,
+    low: null,
+    firstTs: null,
+    lastTs: null,
+    gapSecs: 0,
+    gapFrom: day.startUnix,
+  };
+  let prev = day.startUnix;
+  for (const [ts, high, low, volume] of rows) {
+    if (ts - prev - period > facts.gapSecs) {
+      facts.gapSecs = ts - prev - period;
+      facts.gapFrom = prev;
+    }
+    facts.bars++;
+    facts.volume += volume;
+    if (facts.high === null || high > facts.high) facts.high = high;
+    if (facts.low === null || low < facts.low) facts.low = low;
+    if (facts.firstTs === null) facts.firstTs = ts;
+    facts.lastTs = ts;
+    prev = ts;
+  }
+  // The last bucket ends at the close, so nothing is taken off the tail.
+  if (day.endUnix - prev > facts.gapSecs) {
+    facts.gapSecs = day.endUnix - prev;
+    facts.gapFrom = prev;
+  }
+  return facts;
+}
+
+export interface AnsweredRequest {
+  symbol: string;
+  timeframe: Timeframe;
+  from: number;
+  to: number;
+  answeredAt: number;
+  dataSource?: string;
+}
+
+/**
+ * Records each session-day the answered request covered whole and that had
+ * closed, with the settle margin, when the answer came. Call after ingest:
+ * the row measures what the cache serves. Returns the days recorded.
+ */
+export function recordAnsweredDays(db: Database, answered: AnsweredRequest): string[] {
+  const { symbol, timeframe, from, to, answeredAt } = answered;
+  const config = getInstrumentConfig(symbol);
+  const calendar = loadCalendar(db, config.session.name);
+  const days = sessionDaysOverlapping(from, to, config.session, calendar).filter(
+    (day) =>
+      from <= day.startUnix &&
+      to >= day.endUnix &&
+      answeredAt >= day.endUnix + CLOSE_SETTLE_SECS,
+  );
+  if (days.length === 0) return [];
+
+  const upsert = db.prepare(
+    `INSERT OR REPLACE INTO day_records
+       (symbol, timeframe, session_day, answered_at, request_from, request_to, contract,
+        data_source, day_start, day_end, bars, volume, high, low, first_ts, last_ts,
+        gap_secs, gap_from)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  db.transaction(() => {
+    for (const day of days) {
+      const f = measureSessionDay(db, symbol, timeframe, day);
+      upsert.run(
+        symbol, timeframe, day.label, answeredAt, from, to,
+        frontContractFor(db, symbol, day.label)?.contract ?? UNATTESTED_CONTRACT,
+        answered.dataSource ?? null, day.startUnix, day.endUnix,
+        f.bars, f.volume, f.high, f.low, f.firstTs, f.lastTs, f.gapSecs, f.gapFrom,
+      );
+    }
+  })();
+  return days.map((day) => day.label);
+}
+
+/**
+ * True when NT8 has answered for the whole of `day` as it is bounded now,
+ * after it closed, and the day's front contract has not moved since.
+ */
+export function answeredWhole(
+  db: Database,
+  symbol: string,
+  timeframe: Timeframe,
+  day: SessionDay,
+): boolean {
+  const row = db
+    .prepare(
+      `SELECT answered_at AS answeredAt, request_from AS requestFrom,
+              request_to AS requestTo, contract
+         FROM day_records WHERE symbol = ? AND timeframe = ? AND session_day = ?`,
+    )
+    .get(symbol, timeframe, day.label) as
+    | {
+        answeredAt: number | null;
+        requestFrom: number | null;
+        requestTo: number | null;
+        contract: string;
+      }
+    | undefined;
+  if (!row || row.answeredAt === null || row.requestFrom === null || row.requestTo === null) {
+    return false;
+  }
+  return (
+    row.requestFrom <= day.startUnix &&
+    row.requestTo >= day.endUnix &&
+    row.answeredAt >= day.endUnix + CLOSE_SETTLE_SECS &&
+    row.contract === (frontContractFor(db, symbol, day.label)?.contract ?? UNATTESTED_CONTRACT)
+  );
+}
