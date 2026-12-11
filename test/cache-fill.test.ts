@@ -8,6 +8,7 @@ import {
   ensureCached,
   type DayClassification,
 } from "../src/core/cache/fill.js";
+import { CLOSE_SETTLE_SECS, recordAnsweredDays } from "../src/core/cache/day-records.js";
 import { CME_US_INDEX_FUTURES_ETH } from "../src/core/sessions/templates.js";
 import { loadCalendar } from "../src/core/sessions/calendar.js";
 import { sessionDayRange } from "../src/core/sessions/session-day.js";
@@ -48,21 +49,30 @@ function generateStamps(day: SessionDay, tf: Timeframe): number[] {
   return out;
 }
 
+// A day as a fetch after its close leaves it: every bar, and NT8's answer on record.
 function seedFull(db: DatabaseType, symbol: string, tf: Timeframe, day: SessionDay): void {
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
      VALUES (?, ?, ?, 1, 1, 1, 1, 1)`,
   );
   for (const t of generateStamps(day, tf)) stmt.run(symbol, tf, t);
+  recordAnsweredDays(db, {
+    symbol, timeframe: tf, from: day.startUnix, to: day.endUnix, answeredAt: day.endUnix + CLOSE_SETTLE_SECS,
+  });
 }
 
+// Every `keepEvery`th bar, beside a recorded 1d bar holding the whole day's volume.
 function seedPartial(db: DatabaseType, symbol: string, tf: Timeframe, day: SessionDay, keepEvery: number): void {
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-     VALUES (?, ?, ?, 1, 1, 1, 1, 1)`,
+     VALUES (?, ?, ?, 1, 1, 1, 1, ?)`,
   );
   const stamps = generateStamps(day, tf);
-  for (let i = 0; i < stamps.length; i += keepEvery) stmt.run(symbol, tf, stamps[i]);
+  for (let i = 0; i < stamps.length; i += keepEvery) stmt.run(symbol, tf, stamps[i], 1);
+  stmt.run(symbol, "1d", day.endUnix, stamps.length);
+  recordAnsweredDays(db, {
+    symbol, timeframe: "1d", from: day.startUnix, to: day.endUnix, answeredAt: day.endUnix + CLOSE_SETTLE_SECS,
+  });
 }
 
 describe("classifySessionDay", () => {
@@ -79,7 +89,7 @@ describe("classifySessionDay", () => {
     expect(classifySessionDay(db, "NQ", day, "15m", NOW_FUTURE)).toBe("empty");
   });
 
-  it("partial: some bars cached but structurally incomplete", () => {
+  it("partial: some bars cached, short of the day's 1d bar", () => {
     const db = makeDb();
     seedPartial(db, "NQ", "15m", day, 4); // every 4th bar only
     expect(classifySessionDay(db, "NQ", day, "15m", NOW_FUTURE)).toBe("partial");

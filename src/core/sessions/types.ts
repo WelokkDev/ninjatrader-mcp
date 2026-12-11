@@ -55,5 +55,4 @@ export interface InstrumentConfig {
   session: SessionTemplate;
   alignment: AlignmentStrategy;
   timestampConvention: "close-stamped";
-  density?: "thin";
 }

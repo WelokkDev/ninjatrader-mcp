@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
 import { initializeSchema } from "../../db/schema.js";
 import { ingestCandles } from "../ingest.js";
-import { validateSessionDay } from "../../core/cache/validator.js";
+import { measureSessionDay } from "../../core/cache/day-records.js";
 
 const unix = (y: number, mo1: number, d: number, h: number): number =>
   Math.floor(Date.UTC(y, mo1 - 1, d, h, 0, 0) / 1000);
@@ -74,7 +74,7 @@ describe("ingest convergence", () => {
     expect(stamps(db, "1h")).toEqual(canonical(3600, 23));
     expect(stamps(db, "2h")).toEqual(canonical(7200, 11, DAY_END));
     expect(stamps(db, "4h")).toEqual(canonical(14400, 5, DAY_END));
-    expect(validateSessionDay(db, "NQ", SD, "4h", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "4h", SD).offGrid).toEqual([]);
   });
 
   it("day-refill of a closed day removes off-grid raw extras", () => {
@@ -86,7 +86,7 @@ describe("ingest convergence", () => {
     ingestCandles("NQ", "5m", bars5m(1, 276), db, { mode: "day-refill", nowUnix: AFTER_CLOSE });
     expect(stamps(db, "5m")).toHaveLength(276);
     expect(stamps(db, "5m")).not.toContain(DAY_START + 450);
-    expect(validateSessionDay(db, "NQ", SD, "5m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "5m", SD).offGrid).toEqual([]);
   });
 
   it("append mode never deletes existing raw rows", () => {
@@ -95,7 +95,7 @@ describe("ingest convergence", () => {
     // A late live bar re-arrives via bar_close: single-bar append.
     ingestCandles("NQ", "15m", bars15m(5, 5), db, { mode: "append", nowUnix: AFTER_CLOSE });
     expect(stamps(db, "15m")).toHaveLength(92);
-    expect(validateSessionDay(db, "NQ", SD, "15m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "15m", SD).offGrid).toEqual([]);
   });
 
   it("a truncated day-refill cannot wipe a fuller cached day (canonical rows are never deleted)", () => {
@@ -104,7 +104,7 @@ describe("ingest convergence", () => {
     // Degraded/short fetch: only 10 bars for a day with 92 cached.
     ingestCandles("NQ", "15m", bars15m(1, 10), db, { mode: "day-refill", nowUnix: AFTER_CLOSE });
     expect(stamps(db, "15m")).toHaveLength(92);
-    expect(validateSessionDay(db, "NQ", SD, "15m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "15m", SD).offGrid).toEqual([]);
   });
 
   it("union semantics for canonical bars: a stamp-disjoint refill cannot destroy locally-held bars", () => {
@@ -115,7 +115,7 @@ describe("ingest convergence", () => {
     ingestCandles("NQ", "15m", bars15m(13, 92), db, { mode: "day-refill", nowUnix: AFTER_CLOSE });
     // Canonical bars are never deleted: the union completes the day.
     expect(stamps(db, "15m")).toHaveLength(92);
-    expect(validateSessionDay(db, "NQ", SD, "15m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "15m", SD).offGrid).toEqual([]);
   });
 
   it("a batch spanning two days cannot damage the neighbor: only off-grid rows die", () => {
@@ -136,8 +136,8 @@ describe("ingest convergence", () => {
         `SELECT COUNT(*) AS c FROM candles WHERE symbol='NQ' AND timeframe='15m' AND timestamp > ? AND timestamp <= ?`,
       ).get(bStart, dayB.endUnix),
     ).toEqual({ c: 92 });
-    expect(validateSessionDay(db, "NQ", dayB, "15m", AFTER_CLOSE).status).toBe("ok");
-    expect(validateSessionDay(db, "NQ", SD, "15m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "15m", dayB).offGrid).toEqual([]);
+    expect(measureSessionDay(db, "NQ", "15m", SD).offGrid).toEqual([]);
   });
 
   it("append-mode 15m ingest recomputes derived rows: the forming bucket is updated in place", () => {
@@ -196,7 +196,7 @@ describe("ingest convergence", () => {
       for (let i = 1; i <= 33_000; i++) if (i % 300 !== 0) ins.run(DAY_START + i);
     })();
     ingestCandles("NQ", "5m", bars5m(1, 276), db, { mode: "day-refill", nowUnix: AFTER_CLOSE });
-    expect(validateSessionDay(db, "NQ", SD, "5m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "5m", SD).offGrid).toEqual([]);
   });
 
   it("screens an off-grid bar carried by the refill itself: the day still converges", () => {
@@ -210,7 +210,7 @@ describe("ingest convergence", () => {
       { mode: "day-refill", nowUnix: AFTER_CLOSE },
     );
     expect(stamps(db, "5m")).not.toContain(DAY_START + 450);
-    expect(validateSessionDay(db, "NQ", SD, "5m", AFTER_CLOSE).status).toBe("ok");
+    expect(measureSessionDay(db, "NQ", "5m", SD).offGrid).toEqual([]);
   });
 
   it("neither purges nor screens a declared-but-untimed early-close day (geometry unknown)", () => {

@@ -7,8 +7,8 @@ import { tradingHoursFields } from "../sessions/nt8-hours.js";
 import { loadCalendar, type SessionCalendar } from "../sessions/calendar.js";
 import { getInstrumentConfig, REGISTRY } from "../sessions/registry.js";
 import {
-  mayNeedDailyBar,
   mismatchIsEmpty,
+  sessionDaySource,
   validateSessionDay,
   type ValidationResult,
 } from "./validator.js";
@@ -20,16 +20,19 @@ import { recomputeDerivedForSessionDay } from "./derived.js";
 import { isImportedSource, isSimulatedFeed } from "../../bridge/data-source.js";
 
 // Classification of a single session-day's cache state at a given raw TF.
-//   complete    — bars match expected geometry, nothing to do
+//   complete    — passes validation, nothing to do
 //   empty       — zero bars cached
-//   partial     — some bars cached but structurally incomplete; refetch
-//                 the whole day and overwrite (avoids mid-day join logic)
+//   partial     — fails validation (or serves two contracts); refetch the
+//                 whole day and overwrite (avoids mid-day join logic)
+//   flagged     — fails validation although NT8 already answered for the
+//                 whole day after its close; not refetched automatically
 //   in_progress — session hasn't closed yet (endUnix > nowUnix); always
 //                 refetched so the user's view of "today" stays fresh
 export type SessionDayClass =
   | "complete"
   | "empty"
   | "partial"
+  | "flagged"
   | "in_progress";
 
 export interface DayClassification {
@@ -37,31 +40,6 @@ export interface DayClassification {
   class: SessionDayClass;
   /** Absent for an imported day. */
   validation?: ValidationResult;
-}
-
-/**
- * The `source` of a closed session-day's rows, or null if empty.
- *
- * One row is enough: a session-day has exactly one writer (fill path or
- * importer, never both), so provenance can't be mixed within it. Indexed seek
- * via the (symbol, timeframe, timestamp) primary key, not a scan.
- */
-function sessionDaySource(
-  db: Database,
-  symbol: string,
-  day: SessionDay,
-  timeframe: Timeframe,
-): string | null {
-  const row = db
-    .prepare(
-      `SELECT source FROM candles
-        WHERE symbol = ? AND timeframe = ? AND timestamp > ? AND timestamp <= ?
-        ORDER BY timestamp LIMIT 1`,
-    )
-    .get(symbol, timeframe, day.startUnix, day.endUnix) as
-    | { source: string | null }
-    | undefined;
-  return row?.source ?? null;
 }
 
 export function assessSessionDay(
@@ -86,7 +64,9 @@ export function assessSessionDay(
   else if (validation.status === "ok") {
     // Two contracts served: "partial" so a re-fetch assigns the day's front.
     cls = servesMixedContracts(db, symbol, rawTimeframe, day) ? "partial" : "complete";
-  } else cls = mismatchIsEmpty(validation) ? "empty" : "partial";
+  } else if ((validation.facts?.offGrid.length ?? 0) > 0) cls = "partial";
+  else if (validation.answered) cls = "flagged";
+  else cls = mismatchIsEmpty(validation) ? "empty" : "partial";
   return { day, class: cls, validation };
 }
 
@@ -98,6 +78,11 @@ export function classifySessionDay(
   nowUnix: number,
 ): SessionDayClass {
   return assessSessionDay(db, symbol, day, rawTimeframe, nowUnix).class;
+}
+
+/** Whether a day in this class is fetched without being asked to. */
+export function needsFetch(cls: SessionDayClass): boolean {
+  return cls !== "complete" && cls !== "flagged";
 }
 
 export interface FetchWindow {
@@ -134,7 +119,7 @@ export function planFetchWindows(
   classifications: DayClassification[],
   timeframe?: Timeframe,
 ): FetchWindow[] {
-  const pending = classifications.filter((c) => c.class !== "complete").map((c) => c.day);
+  const pending = classifications.filter((c) => needsFetch(c.class)).map((c) => c.day);
 
   if (timeframe === "1d") {
     const windows: FetchWindow[] = [];
@@ -204,34 +189,13 @@ export interface EnsureCachedResult {
   // True iff a fetch this call was served by (and rejected for) the Simulated
   // Data Feed, so nothing was cached. get_candles surfaces it as a warning.
   simFeedRejected: boolean;
-  // True when 1d bars were asked for, which can rewrite days as any fetch can.
-  dailyRequested: boolean;
   refusedWindows?: number;
 }
 
-/** Best-effort. `through` widens the request so it also covers the rest of a batch. */
-export async function fetchMissingDailyBars(
-  db: Database,
-  symbol: string,
-  days: SessionDay[],
-  timeframe: Timeframe,
-  template: SessionTemplate,
-  request: EnsureCachedDeps["request"],
-  nowUnix: number,
-  through?: number,
-): Promise<void> {
-  // An imported day is never re-judged, so it is never waiting on a daily bar.
-  const waiting = days.filter(
-    (day) =>
-      !isImportedSource(sessionDaySource(db, symbol, day, timeframe)) &&
-      validateSessionDay(db, symbol, day, timeframe, nowUnix).needsDailyBar,
-  );
-  await requestDailyBars(symbol, waiting, template, request, through);
-}
-
 /**
- * Asks for the 1d bar of each settled day NT8 has not answered for whole.
- * Best-effort; true when a request went out.
+ * Asks for the 1d bar of each settled day NT8 has not answered for whole:
+ * the bar a day is verified against. Best-effort. `through` widens the
+ * request so it also covers the rest of a batch.
  */
 export async function fetchUnrecordedDailyBars(
   db: Database,
@@ -242,26 +206,16 @@ export async function fetchUnrecordedDailyBars(
   request: EnsureCachedDeps["request"],
   nowUnix: number,
   through?: number,
-): Promise<boolean> {
+): Promise<void> {
+  // An imported day is not checked against NT8's 1d bar, and a 1d answer could move its front.
   const waiting = days.filter(
     (day) =>
       day.endUnix + CLOSE_SETTLE_SECS <= nowUnix &&
       !answeredWhole(db, symbol, "1d", day) &&
       !isImportedSource(sessionDaySource(db, symbol, day, timeframe)),
   );
-  await requestDailyBars(symbol, waiting, template, request, through);
-  return waiting.length > 0;
-}
-
-async function requestDailyBars(
-  symbol: string,
-  days: SessionDay[],
-  template: SessionTemplate,
-  request: EnsureCachedDeps["request"],
-  through?: number,
-): Promise<void> {
   const windows = planFetchWindows(
-    days.map((day) => ({ day, class: "empty" as const })),
+    waiting.map((day) => ({ day, class: "empty" as const })),
     "1d",
   );
   for (const window of windows) {
@@ -303,6 +257,9 @@ async function requestDailyBars(
  * best-effort; refetching today on every query keeps the view fresh
  * without depending on stream reliability.
  *
+ * A "flagged" day (NT8 already answered for it after its close) is not
+ * refetched; prefetch_candles' `refetch` asks again.
+ *
  * A connected plan over `maxWindows` is refused whole, setting refusedWindows.
  */
 export async function ensureCached(
@@ -320,10 +277,9 @@ export async function ensureCached(
   // Calendar-aware enumeration: closed days don't exist; timed early-close
   // days carry adjusted geometry so they can classify complete.
   const days = sessionDaysOverlapping(startTs, endTs, template, calendar);
-  // A cached day waiting only on its daily bar is settled by that bar, not a refetch.
-  const wantsDailyBar = mayNeedDailyBar(symbol, rawTimeframe);
-  if (wantsDailyBar && deps.isConnected()) {
-    await fetchMissingDailyBars(db, symbol, days, rawTimeframe, template, deps.request, nowUnix);
+  // First, so each day is judged against its 1d bar before anything is planned.
+  if (rawTimeframe !== "1d" && deps.isConnected()) {
+    await fetchUnrecordedDailyBars(db, symbol, days, rawTimeframe, template, deps.request, nowUnix);
   }
   const classifications = days.map((day) =>
     assessSessionDay(db, symbol, day, rawTimeframe, nowUnix),
@@ -338,7 +294,6 @@ export async function ensureCached(
     errors: [],
     bridgeDisconnected: false,
     simFeedRejected: false,
-    dailyRequested: false,
   };
 
   if (windows.length > 0 && !deps.isConnected()) {
@@ -358,20 +313,15 @@ export async function ensureCached(
     return result;
   }
 
-  if (rawTimeframe !== "1d" && deps.isConnected()) {
-    result.dailyRequested = await fetchUnrecordedDailyBars(
-      db, symbol, days, rawTimeframe, template, deps.request, nowUnix,
-    );
-  }
   if (windows.length === 0) return result;
 
   const fetchedWindows: FetchWindow[] = [];
   for (const window of windows) {
     // A window can complete between planning and its turn (a batched daily
-    // span, an overlapping fill). Only skip when EVERY day in it is complete.
+    // span, an overlapping fill). Only skip when no day in it still needs a fetch.
     if (
       window.days.every(
-        (day) => classifySessionDay(db, symbol, day, rawTimeframe, nowUnix) === "complete",
+        (day) => !needsFetch(classifySessionDay(db, symbol, day, rawTimeframe, nowUnix)),
       )
     ) {
       result.windowsFetched++;
@@ -447,18 +397,6 @@ export async function ensureCached(
         }
       }
     }
-  }
-
-  if (wantsDailyBar) {
-    await fetchMissingDailyBars(
-      db,
-      symbol,
-      fetchedWindows.flatMap((w) => w.days),
-      rawTimeframe,
-      template,
-      deps.request,
-      nowUnix,
-    );
   }
 
   return result;

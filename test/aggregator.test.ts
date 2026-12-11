@@ -460,10 +460,8 @@ describe("calendar-aware aggregation (holiday early close)", () => {
     expect(out[out.length - 1].partial).toBeUndefined();
   });
 
-  it("derived stamps on an early-close day satisfy the validator's adjusted geometry", async () => {
-    const { default: Database } = await import("better-sqlite3");
-    const { initializeSchema } = await import("../src/db/schema.js");
-    const { validateSessionDay } = await import("../src/core/cache/validator.js");
+  it("derived stamps on an early-close day land on the adjusted geometry", async () => {
+    const { expectedCloseStamps } = await import("../src/core/cache/validator.js");
 
     const start = et("2026-02-15T18:00");
     const end = et("2026-02-16T13:00"); // 68,400s session = 76 x 15m
@@ -473,11 +471,6 @@ describe("calendar-aware aggregation (holiday early close)", () => {
     }
     expect(input).toHaveLength(76);
 
-    const db = new Database(":memory:");
-    initializeSchema(db);
-    const insert = db.prepare(
-      "INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume) VALUES ('NQ', ?, ?, 1, 1, 1, 1, 1)",
-    );
     const adjustedDay = { label: "2026-02-16", startUnix: start, endUnix: end };
 
     for (const tf of ["30m", "1h", "2h", "4h", "8h"] as const) {
@@ -486,9 +479,7 @@ describe("calendar-aware aggregation (holiday early close)", () => {
         calendar: FEB16_CAL,
         now: et("2026-03-01T00:00"),
       });
-      for (const c of derived) insert.run(tf, c.timestamp);
-      const v = validateSessionDay(db, "NQ", adjustedDay, tf, et("2026-03-01T00:00"));
-      expect(v.status, `${tf}: missing=${v.missing.join(",")} extra=${v.extra.join(",")}`).toBe("ok");
+      expect(derived.map((c) => c.timestamp), tf).toEqual(expectedCloseStamps(adjustedDay, tf));
     }
   });
 });

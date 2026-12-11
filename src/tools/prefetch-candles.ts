@@ -26,6 +26,7 @@ export interface PrefetchStartArgs {
   timeframe: RawTimeframe;
   start: string;
   end: string;
+  refetch?: boolean;
 }
 
 export interface PrefetchToolDeps {
@@ -35,7 +36,7 @@ export interface PrefetchToolDeps {
 }
 
 export function createPrefetchToolHandlers(deps: PrefetchToolDeps) {
-  const start = async ({ symbol, timeframe, start, end }: PrefetchStartArgs): Promise<ToolResult> => {
+  const start = async ({ symbol, timeframe, start, end, refetch }: PrefetchStartArgs): Promise<ToolResult> => {
     if (!SUPPORTED_SYMBOLS.includes(symbol)) {
       return errorResult(`Unsupported symbol: ${symbol}. Supported: ${SUPPORTED_SYMBOLS.join(", ")}`);
     }
@@ -70,6 +71,7 @@ export function createPrefetchToolHandlers(deps: PrefetchToolDeps) {
       days,
       template: config.session,
       ...(deps.owner !== undefined ? { owner: deps.owner } : {}),
+      ...(refetch === true && { refetch: true }),
     });
     if ("error" in res) return errorResult(res.error);
     return jsonResult({
@@ -117,6 +119,12 @@ export function registerPrefetchTools(server: McpServer, session: SessionContext
         .string()
         .describe("Start session-day (YYYY-MM-DD, close-date convention, same as get_candles)."),
       end: z.string().describe("End session-day (YYYY-MM-DD), inclusive."),
+      refetch: z
+        .boolean()
+        .optional()
+        .describe(
+          "Fetch every day again, even complete ones or ones flagged after NinjaTrader already answered (imported days excepted).",
+        ),
     },
     handlers.start,
   );

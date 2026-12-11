@@ -28,6 +28,21 @@ export const LIVE_TIMEFRAMES: ReadonlyArray<LiveTimeframe> = [
   "1s", "5s", "15s", "1m", "5m", "15m",
 ];
 
+// "1d" has no fixed period: its single bar spans the session-day.
+export const SECONDS_PER_TIMEFRAME: Record<Exclude<Timeframe, "1d">, number> = {
+  "1s": 1,
+  "5s": 5,
+  "15s": 15,
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "2h": 7200,
+  "4h": 14400,
+  "8h": 28800,
+};
+
 export const SUB_MINUTE_TIMEFRAMES: ReadonlyArray<SubMinuteTimeframe> = ["1s", "5s", "15s"];
 
 // `ReadonlyArray.includes` isn't a type guard; these narrow without a cast.

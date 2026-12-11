@@ -29,12 +29,26 @@ function memDb() {
   return db;
 }
 
-function seed15m(db: Database.Database, day: SessionDay): void {
+function seedBars15m(db: Database.Database, day: SessionDay): void {
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
      VALUES ('NQ', '15m', ?, 1, 2, 0.5, 1.5, 10)`,
   );
   for (let t = day.startUnix + 900; t <= day.endUnix; t += 900) stmt.run(t);
+}
+
+/** NT8's answer to a 15m request over `asked`, on record as the response handler leaves it. */
+function answer15m(db: Database.Database, asked: { startUnix: number; endUnix: number }): void {
+  recordAnsweredDays(db, {
+    symbol: "NQ", timeframe: "15m", from: asked.startUnix, to: asked.endUnix,
+    answeredAt: D3.endUnix + 3600,
+  });
+}
+
+// A day as a fetch after its close leaves it: every bar, and the answer on record.
+function seed15m(db: Database.Database, day: SessionDay): void {
+  seedBars15m(db, day);
+  answer15m(db, day);
 }
 
 /** A request fake that "heals" like the real candles_response handler:
@@ -176,7 +190,8 @@ describe("PrefetchManager jobs", () => {
     // While D2 waits, an inline fill completes it and a calendar sync records
     // the 13:00 close — the cache is complete under the ADJUSTED geometry.
     const trimmedEnd = D2.startUnix + 76 * 900;
-    seed15m(db, { label: "trim", startUnix: D2.startUnix, endUnix: trimmedEnd });
+    seedBars15m(db, { label: "trim", startUnix: D2.startUnix, endUnix: trimmedEnd });
+    answer15m(db, D2); // the fill asked for the day as the template bounded it
     const { recordNt8Close } = await import("../../sessions/calendar.js");
     recordNt8Close(db, "cme_us_index_futures_eth", "2026-05-05", "13:00");
 
@@ -260,7 +275,7 @@ describe("PrefetchManager jobs", () => {
     if ("error" in status) throw new Error(status.error);
     expect(status.job.state).toBe("completed_with_failures");
     expect(status.job.failures[0].day).toBe("2026-05-04");
-    expect(status.job.failures[0].error).toMatch(/still empty/);
+    expect(status.job.failures[0].error).toMatch(/named no connected data provider/);
   });
 
   it("isolates a rejected day while the rest succeed", async () => {
@@ -383,7 +398,7 @@ describe("PrefetchManager jobs", () => {
     await m.whenSettled(started.job.jobId);
   });
 
-  it("fails a declared half-day with no close time, and says why", async () => {
+  it("judges a declared half-day with no close time like any other day", async () => {
     const db = memDb();
     db.prepare(
       `INSERT INTO session_calendar (template, date, kind, source)
@@ -392,11 +407,31 @@ describe("PrefetchManager jobs", () => {
     // NT8 returns a clean 13:00-EDT-trimmed session (76 x 15m).
     const trimmedEnd = D1.startUnix + 76 * 900;
     const m = manager(db, async (_type, payload) => {
-      seed15m(db, {
-        label: "trim",
-        startUnix: payload.from as number,
-        endUnix: trimmedEnd,
-      });
+      const asked = { startUnix: payload.from as number, endUnix: payload.to as number };
+      seedBars15m(db, { label: "trim", startUnix: asked.startUnix, endUnix: trimmedEnd });
+      answer15m(db, asked);
+      return {};
+    });
+    const started = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1], template: TEMPLATE });
+    if ("error" in started) throw new Error(started.error);
+    await m.whenSettled(started.job.jobId);
+    expect(m.status(started.job.jobId)).toMatchObject({ job: { state: "completed", fetched: 1 } });
+  });
+
+  it("fails a declared half-day with no close time whose bars sit off the grid, and says why", async () => {
+    const db = memDb();
+    db.prepare(
+      `INSERT INTO session_calendar (template, date, kind, source)
+       VALUES ('cme_us_index_futures_eth', '2026-05-04', 'modified', 'nt8')`,
+    ).run();
+    // NT8 returns a session trimmed to 13:07 EDT, ending in a stub off the template grid.
+    const trimmedEnd = D1.startUnix + 76 * 900;
+    const m = manager(db, async (_type, payload) => {
+      seed15m(db, { label: "trim", startUnix: payload.from as number, endUnix: trimmedEnd });
+      db.prepare(
+        `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
+         VALUES ('NQ', '15m', ?, 1, 2, 0.5, 1.5, 10)`,
+      ).run(trimmedEnd + 420);
       return {};
     });
     const started = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1], template: TEMPLATE });
@@ -529,15 +564,41 @@ describe("the daily bar a day is verified against", () => {
     ]);
   });
 
+  it("queues a day it cannot check yet, and skips it once its 1d bar agrees", async () => {
+    const db = memDb();
+    // D1 was cached before this cache recorded answers, and has no 1d bar yet.
+    db.prepare(`UPDATE schema_migrations SET applied_at = ? WHERE name = 'day_records_started'`).run(
+      D3.endUnix,
+    );
+    seedBars15m(db, D1);
+    const asked: unknown[] = [];
+    const m = managerSeeingDaily(db, async (_type, payload) => {
+      asked.push(payload.timeframe);
+      if (payload.timeframe === "1d") {
+        db.prepare(
+          `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
+           VALUES ('NQ', '1d', ?, 1, 2, 0.5, 1.5, 920)`,
+        ).run(D1.endUnix);
+        recordAnsweredDays(db, {
+          symbol: "NQ", timeframe: "1d", from: payload.from as number, to: payload.to as number,
+          answeredAt: D3.endUnix + 3600, dataSource: "Rithmic",
+        });
+      }
+      return {};
+    });
+    const res = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1], template: TEMPLATE });
+    if ("error" in res) throw new Error(res.error);
+    expect(res.job.alreadyComplete).toBe(0);
+    await m.whenSettled(res.job.jobId);
+
+    expect(asked).toEqual(["1d"]);
+    expect(m.status(res.job.jobId)).toMatchObject({
+      job: { state: "completed", alreadyComplete: 1, fetched: 0, failed: 0 },
+    });
+  });
+
   it("stops at a cancel that lands while the daily bar is being fetched", async () => {
     const db = memDb();
-    const bar = db.prepare(
-      `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-       VALUES ('M6E', '15m', ?, 1, 2, 0.5, 1.5, 10)`,
-    );
-    for (let t = D1.startUnix + 900, i = 0; t <= D1.endUnix; t += 900, i++) {
-      if (![0, 1, 2, 40].includes(i)) bar.run(t);
-    }
     const { request, calls } = deferredRequest();
     const m = managerSeeingDaily(db, request);
     const res = m.startJob({ symbol: "M6E", rawTimeframe: "15m", days: [D1], template: CME_FX_FUTURES_ETH });
@@ -551,6 +612,119 @@ describe("the daily bar a day is verified against", () => {
 
     expect(calls).toHaveLength(1);
     expect(m.status(res.job.jobId)).toMatchObject({ job: { state: "cancelled", cancelled: 1 } });
+  });
+});
+
+describe("an answer that does not count", () => {
+  const failure = (m: PrefetchManager, jobId: string) => {
+    const status = m.status(jobId);
+    if ("error" in status) throw new Error(status.error);
+    return status.job;
+  };
+
+  it("fails a refetched day the Simulated Data Feed answered for, though its old bars still pass", async () => {
+    const db = memDb();
+    seed15m(db, D1);
+    const m = manager(db, async () => ({ dataSource: "Simulated Data Feed" }));
+    const res = m.startJob({
+      symbol: "NQ", rawTimeframe: "15m", days: [D1], template: TEMPLATE, refetch: true,
+    });
+    if ("error" in res) throw new Error(res.error);
+    await m.whenSettled(res.job.jobId);
+
+    const job = failure(m, res.job.jobId);
+    expect(job).toMatchObject({ state: "completed_with_failures", fetched: 0, failed: 1 });
+    expect(job.failures[0].error).toMatch(/Simulated Data Feed .* nothing was fetched/);
+  });
+
+  it("says a response inside the settle margin came too soon after the close", async () => {
+    const db = memDb();
+    const m = new PrefetchManager({
+      db,
+      isConnected: () => true,
+      nowMs: () => (D1.endUnix + 60) * 1000,
+      request: async () => {
+        seedBars15m(db, D1);
+        return { dataSource: "Rithmic" };
+      },
+    });
+    const res = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1], template: TEMPLATE });
+    if ("error" in res) throw new Error(res.error);
+    await m.whenSettled(res.job.jobId);
+
+    const job = failure(m, res.job.jobId);
+    expect(job).toMatchObject({ state: "completed_with_failures", failed: 1 });
+    expect(job.failures[0].error).toMatch(/less than five minutes after the day's close/);
+  });
+});
+
+describe("days NT8 already answered for", () => {
+  const AFTER = D3.endUnix + 3600;
+  /** D1: 15m answered whole after the close, its volume half its recorded 1d bar's. */
+  function flaggedDay(db: Database.Database): void {
+    seed15m(db, D1);
+    for (const tf of ["15m", "1d"] as const) {
+      if (tf === "1d") {
+        db.prepare(
+          `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
+           VALUES ('NQ', '1d', ?, 1, 2, 0.5, 1.5, 1840)`,
+        ).run(D1.endUnix);
+      }
+      recordAnsweredDays(db, { symbol: "NQ", timeframe: tf, from: D1.startUnix, to: D1.endUnix, answeredAt: AFTER });
+    }
+  }
+
+  it("lists a flagged day as a failure without asking NT8 again", async () => {
+    const db = memDb();
+    flaggedDay(db);
+    const request = vi.fn(async () => ({}));
+    const m = managerSeeingDaily(db, request);
+    const res = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1], template: TEMPLATE });
+    if ("error" in res) throw new Error(res.error);
+    await m.whenSettled(res.job.jobId);
+
+    expect(request).not.toHaveBeenCalled();
+    const status = m.status(res.job.jobId);
+    if ("error" in status) throw new Error(status.error);
+    expect(status.job).toMatchObject({ state: "completed_with_failures", failed: 1, daysTotal: 1 });
+    expect(status.job.failures[0].error).toMatch(/920 is 50.00% short of the 1d bar's 1840.*refetch: true/);
+  });
+
+  it("asks again for every day with refetch, imported days excepted", async () => {
+    const db = memDb();
+    flaggedDay(db);
+    seed15m(db, D2);
+    seed15m(db, D3);
+    db.prepare(`UPDATE candles SET source = 'databento' WHERE timeframe = '15m' AND timestamp > ? AND timestamp <= ?`).run(
+      D3.startUnix,
+      D3.endUnix,
+    );
+    const calls: Array<Record<string, unknown>> = [];
+    const m = manager(db, async (_type, payload) => {
+      calls.push(payload);
+      return {};
+    });
+    const res = m.startJob({ symbol: "NQ", rawTimeframe: "15m", days: [D1, D2, D3], template: TEMPLATE, refetch: true });
+    if ("error" in res) throw new Error(res.error);
+    await m.whenSettled(res.job.jobId);
+
+    expect(calls.map((c) => c.from)).toEqual([D1.startUnix, D2.startUnix]);
+    expect(m.status(res.job.jobId)).toMatchObject({
+      job: { state: "completed_with_failures", fetched: 1, failed: 1, alreadyComplete: 1 },
+    });
+  });
+
+  it("refetches daily bars in one batched request", async () => {
+    const db = memDb();
+    const calls: Array<Record<string, unknown>> = [];
+    const m = managerSeeingDaily(db, async (_type, payload) => {
+      calls.push(payload);
+      return {};
+    });
+    const res = m.startJob({ symbol: "NQ", rawTimeframe: "1d", days: [D1, D2, D3], template: TEMPLATE, refetch: true });
+    if ("error" in res) throw new Error(res.error);
+    await m.whenSettled(res.job.jobId);
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[D1.startUnix, D3.endUnix]]);
   });
 });
 
@@ -727,6 +901,7 @@ describe("a day serving two contracts is fetched again", () => {
           nowUnix: D3.endUnix + 7200, // after the job was created
           contractForDay: () => "NQ 09-26",
         });
+        answer15m(db, { startUnix: payload.from as number, endUnix: payload.to as number });
         return {};
       };
       const m = manager(db, request);

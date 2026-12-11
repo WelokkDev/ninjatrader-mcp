@@ -361,7 +361,7 @@ export function ingestCandles(
   if (timeframe === "1d") {
     let checked = 0;
     for (const b of normalizedDaily) {
-      const r = reconcileDailyAgainstIntraday(database, symbol, b.day, b.candle, nowUnix);
+      const r = reconcileDailyAgainstIntraday(database, symbol, b.day, b.candle, nowUnix, priceBasis);
       if (r.against === null) continue;
       checked++;
       if (r.mismatches.length > 0) dailyMismatches.push(r);
@@ -371,11 +371,11 @@ export function ingestCandles(
       const more = dailyMismatches.length > 3 ? ` …and ${dailyMismatches.length - 3} more` : "";
       console.error(
         `[ingest] 1d RECONCILE FAILED for ${symbol}: ${dailyMismatches.length}/${checked} day(s) disagree with their cached intraday bars — ${head}${more}. ` +
-          `The daily stream may be filed against the wrong sessions (NT8 stamp convention) or a different contract. Do NOT trust 1d for this symbol until this is resolved.`,
+          `Either the daily stream is filed against the wrong sessions (NT8 stamp convention) or a different contract, or NT8's intraday answer for those days is missing bars; get_candles flags the intraday side.`,
       );
     } else if (checked > 0) {
       console.error(
-        `[ingest] 1d reconciled clean for ${symbol}: ${checked} day(s) match their cached intraday OHLC`,
+        `[ingest] 1d reconciled clean for ${symbol}: ${checked} day(s) match their cached intraday open/high/low`,
       );
     }
   }

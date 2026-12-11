@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { initializeSchema } from "../../../db/schema.js";
 import { ingestCandles } from "../../../bridge/ingest.js";
 import { classifySessionDay } from "../fill.js";
+import { recordAnsweredDays } from "../day-records.js";
 import {
   assignFrontContract,
   contractEventsFor,
@@ -64,6 +65,8 @@ function fetch(db: Database.Database, contract: string | null, from = 1, to = 92
     nowUnix: AFTER,
     contractForDay: () => contract,
   });
+  // As the response handler does once a whole-day answer is ingested.
+  recordAnsweredDays(db, { symbol: "NQ", timeframe: "15m", from: START, to: END, answeredAt: AFTER });
 }
 
 function live(db: Database.Database, contract: string | null, from: number, to: number, base = 100) {

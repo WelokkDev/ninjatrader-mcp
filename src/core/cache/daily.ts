@@ -2,7 +2,7 @@ import type { Database } from "better-sqlite3";
 import type { SessionDay } from "../sessions/types.js";
 import type { Candle, Timeframe } from "../types.js";
 import type { SessionDayResolver } from "../sessions/session-day.js";
-import { validateSessionDay } from "./validator.js";
+import { answeredWhole, AS_TRADED } from "./day-records.js";
 
 // Daily ("1d") is a RAW stream: NT8 builds one bar per session-day off the
 // same trading-hours template we resolve session-days with. Two things about
@@ -19,8 +19,10 @@ import { validateSessionDay } from "./validator.js";
 //    convention we didn't anticipate (e.g. a stamp rolled to the following
 //    midnight) would shift every bar by one session, silently. So each
 //    ingested daily bar is reconciled against the intraday bars already
-//    cached for the day it was assigned to: same session, same OHLC. A
-//    mismatch is reported loudly instead of being quietly written.
+//    cached for the day it was assigned to: same session, same open, high
+//    and low. Not the close: NT8's daily close is the exchange settlement,
+//    not the session's last trade. A mismatch is reported loudly instead of
+//    being quietly written.
 
 /** How the incoming stamp related to its session-day — the observed NT8
  *  convention, reported once per ingest so the first real fetch settles it. */
@@ -97,14 +99,14 @@ export function summarizeConventions(bars: readonly NormalizedDailyBar[]): strin
 const RECONCILE_TIMEFRAMES: readonly Timeframe[] = ["15m", "5m", "15s"];
 
 export interface DailyFieldMismatch {
-  field: "open" | "high" | "low" | "close";
+  field: "open" | "high" | "low";
   daily: number;
   intraday: number;
 }
 
 export interface DailyReconcileResult {
   day: string;
-  /** The intraday TF the check ran against; null = no complete TF cached. */
+  /** The intraday TF the check ran against; null = none NT8 answered for whole. */
   against: Timeframe | null;
   mismatches: DailyFieldMismatch[];
 }
@@ -112,11 +114,11 @@ export interface DailyReconcileResult {
 /**
  * Check one ingested daily bar against the intraday bars already cached for
  * the session-day it was assigned to: the daily open must equal the session's
- * first intraday open, the close its last close, and the extremes must agree.
+ * first intraday open, and the extremes must agree.
  *
- * Only runs against a CLOSED session-day that is structurally complete at some
- * intraday TF — a holed intraday day would report false extremes. Returns
- * `against: null` when no such TF is cached (nothing to say, not a pass).
+ * Only runs against a CLOSED session-day NT8 answered for whole, after its
+ * close, at some intraday TF, and only when both sides are as-traded. Returns
+ * `against: null` when there is none (nothing to say, not a pass).
  *
  * This is the guard that makes re-stamping trustworthy: a daily bar filed
  * under the wrong session cannot match that session's own intraday bars.
@@ -127,23 +129,23 @@ export function reconcileDailyAgainstIntraday(
   day: SessionDay,
   daily: Candle,
   nowUnix: number,
+  dailyBasis: string | null,
 ): DailyReconcileResult {
-  if (day.endUnix > nowUnix) return { day: day.label, against: null, mismatches: [] };
+  if (day.endUnix > nowUnix || dailyBasis !== AS_TRADED) {
+    return { day: day.label, against: null, mismatches: [] };
+  }
 
   for (const tf of RECONCILE_TIMEFRAMES) {
-    if (validateSessionDay(db, symbol, day, tf, nowUnix).status !== "ok") continue;
+    if (!answeredWhole(db, symbol, tf, day)) continue;
 
     const agg = db
       .prepare(
         `SELECT MAX(high) AS hi, MIN(low) AS lo,
+                COUNT(*) - COUNT(CASE WHEN price_basis = '${AS_TRADED}' THEN 1 END) AS other_basis,
                 (SELECT open  FROM candles
                   WHERE symbol = ? AND timeframe = ?
                     AND timestamp > ? AND timestamp <= ?
-                  ORDER BY timestamp ASC  LIMIT 1) AS first_open,
-                (SELECT close FROM candles
-                  WHERE symbol = ? AND timeframe = ?
-                    AND timestamp > ? AND timestamp <= ?
-                  ORDER BY timestamp DESC LIMIT 1) AS last_close
+                  ORDER BY timestamp ASC  LIMIT 1) AS first_open
            FROM candles
           WHERE symbol = ? AND timeframe = ?
             AND timestamp > ? AND timestamp <= ?`,
@@ -151,15 +153,14 @@ export function reconcileDailyAgainstIntraday(
       .get(
         symbol, tf, day.startUnix, day.endUnix,
         symbol, tf, day.startUnix, day.endUnix,
-        symbol, tf, day.startUnix, day.endUnix,
       ) as {
       hi: number | null;
       lo: number | null;
+      other_basis: number;
       first_open: number | null;
-      last_close: number | null;
     };
 
-    if (agg.first_open === null || agg.last_close === null || agg.hi === null || agg.lo === null) {
+    if (agg.first_open === null || agg.hi === null || agg.lo === null || agg.other_basis > 0) {
       continue;
     }
 
@@ -176,7 +177,6 @@ export function reconcileDailyAgainstIntraday(
     check("open", daily.open, agg.first_open);
     check("high", daily.high, agg.hi);
     check("low", daily.low, agg.lo);
-    check("close", daily.close, agg.last_close);
 
     return { day: day.label, against: tf, mismatches };
   }

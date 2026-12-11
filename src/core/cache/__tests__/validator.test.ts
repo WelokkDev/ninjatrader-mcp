@@ -2,9 +2,13 @@ import { describe, it, expect } from "vitest";
 import Database from "better-sqlite3";
 import { initializeSchema } from "../../../db/schema.js";
 import {
+  expectedBarCount,
   expectedCloseStamps,
+  NOT_ANSWERED_NOTE,
   validateSessionDay,
 } from "../validator.js";
+import { CLOSE_SETTLE_SECS, recordAnsweredDays } from "../day-records.js";
+import type { Timeframe } from "../../types.js";
 
 const unix = (y: number, mo1: number, d: number, h: number): number =>
   Math.floor(Date.UTC(y, mo1 - 1, d, h, 0, 0) / 1000);
@@ -13,203 +17,278 @@ const unix = (y: number, mo1: number, d: number, h: number): number =>
 const D1 = { label: "2026-05-04", startUnix: unix(2026, 5, 3, 22), endUnix: unix(2026, 5, 4, 21) };
 const NOW = unix(2026, 6, 1, 0);
 
+const recordsBegan = (db: Database.Database, at: number) =>
+  db.prepare(`UPDATE schema_migrations SET applied_at = ? WHERE name = 'day_records_started'`).run(at);
+
+/** A cache that began recording answers after D1 closed, unless a test says otherwise. */
 function memDb() {
   const db = new Database(":memory:");
   initializeSchema(db);
+  recordsBegan(db, NOW);
   return db;
 }
 
-// Full 23h session-day of 15m bars = 92 close-stamps; `skip` drops that many
-// stamps off the end to make the day structurally incomplete.
-function seed15m(db: Database.Database, day: { startUnix: number }, skip = 0): void {
-  const stmt = db.prepare(
-    `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-     VALUES ('NQ', '15m', ?, 1, 2, 0.5, 1.5, 10)`,
-  );
-  for (let i = 1; i <= 92 - skip; i++) stmt.run(day.startUnix + i * 900);
-}
-
-// Insert every expected 15s stamp for `day` except the `omit`ted ones.
-function seed15s(
-  db: Database.Database,
-  day: { startUnix: number; endUnix: number },
-  omit: readonly number[] = [],
-): void {
-  const skip = new Set(omit);
-  const stmt = db.prepare(
-    `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-     VALUES ('NQ', '15s', ?, 1, 2, 0.5, 1.5, 10)`,
-  );
-  db.transaction(() => {
-    for (const t of expectedCloseStamps(day, "15s")) {
-      if (!skip.has(t)) stmt.run(t);
-    }
-  })();
-}
-
-function seedWithHoles(
+const insert = (
   db: Database.Database,
   symbol: string,
-  omit: readonly number[],
-  dailyVolume?: number,
-): number {
-  const skip = new Set(omit);
-  const stmt = db.prepare(
-    `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-     VALUES (?, ?, ?, 1, 2, 0.5, 1.5, ?)`,
+  tf: Timeframe,
+  t: number,
+  bar: { high?: number; low?: number; volume?: number; source?: string; basis?: string | null } = {},
+): void => {
+  db.prepare(
+    `INSERT OR REPLACE INTO candles
+       (symbol, timeframe, timestamp, open, high, low, close, volume, source, price_basis)
+     VALUES (?, ?, ?, 1, ?, ?, 1.5, ?, ?, ?)`,
+  ).run(
+    symbol, tf, t, bar.high ?? 2, bar.low ?? 0.5, bar.volume ?? 10, bar.source ?? "nt8",
+    bar.basis === undefined ? "as_traded" : bar.basis,
   );
+};
+
+/** 15m bars for D1 minus the `omit`ted bucket indexes; returns their volume. */
+function seed15m(db: Database.Database, symbol: string, omit: readonly number[] = []): number {
+  const skip = new Set(omit);
   let volume = 0;
   expectedCloseStamps(D1, "15m").forEach((t, i) => {
     if (skip.has(i)) return;
-    stmt.run(symbol, "15m", t, 10);
+    insert(db, symbol, "15m", t);
     volume += 10;
   });
-  if (dailyVolume !== undefined) stmt.run(symbol, "1d", D1.endUnix, dailyVolume);
   return volume;
 }
 
-describe("15s sparse tolerance (zero-tick buckets)", () => {
-  it("accepts a closed 15s day with scattered zero-tick gaps as ok", () => {
-    const db = memDb();
-    const all = expectedCloseStamps(D1, "15s");
-    const omit = all.filter((_, i) => i % 138 === 137); // 40 isolated stamps
-    seed15s(db, D1, omit);
-    const r = validateSessionDay(db, "NQ", { ...D1 }, "15s", NOW);
-    expect(r.status).toBe("ok");
-    expect(r.missing.length).toBe(omit.length); // diagnostics stay populated
-  });
+function answer(db: Database.Database, symbol: string, tf: Timeframe, answeredAt: number): void {
+  recordAnsweredDays(db, { symbol, timeframe: tf, from: D1.startUnix, to: D1.endUnix, answeredAt });
+}
 
-  it("rejects when more than 2% of stamps are missing", () => {
-    const db = memDb();
-    const all = expectedCloseStamps(D1, "15s");
-    const omit = all.filter((_, i) => i % 40 === 39); // 138 stamps = 2.5%
-    seed15s(db, D1, omit);
-    expect(validateSessionDay(db, "NQ", { ...D1 }, "15s", NOW).status).toBe("mismatch");
-  });
-
-  it("rejects a contiguous gap longer than 2 minutes but allows one at the limit", () => {
-    const all = expectedCloseStamps(D1, "15s");
-    const nine = memDb(); // 9 x 15s = 135s hole: a real outage, not a lull
-    seed15s(nine, D1, all.slice(1000, 1009));
-    expect(validateSessionDay(nine, "NQ", { ...D1 }, "15s", NOW).status).toBe("mismatch");
-    const eight = memDb(); // 8 x 15s = 120s: at the tolerance boundary
-    seed15s(eight, D1, all.slice(1000, 1008));
-    expect(validateSessionDay(eight, "NQ", { ...D1 }, "15s", NOW).status).toBe("ok");
-  });
-
-  it("rejects a sparse day that also holds an off-grid orphan stamp", () => {
-    const db = memDb();
-    const all = expectedCloseStamps(D1, "15s");
-    seed15s(db, D1, all.filter((_, i) => i % 1000 === 999));
-    db.prepare(
-      `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-       VALUES ('NQ', '15s', ?, 1, 2, 0.5, 1.5, 10)`,
-    ).run(D1.startUnix + 7);
-    expect(validateSessionDay(db, "NQ", { ...D1 }, "15s", NOW).status).toBe("mismatch");
-  });
-
-  it("keeps denser timeframes exact — one missing 15m bar is still a mismatch", () => {
-    const db = memDb();
-    seed15m(db, D1, 1);
-    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("mismatch");
-  });
-});
+/** A 1d bar NT8 answered for after the close. */
+function recordDaily(
+  db: Database.Database,
+  symbol: string,
+  bar: { high?: number; low?: number; volume: number; basis?: string | null },
+): void {
+  insert(db, symbol, "1d", D1.endUnix, bar);
+  answer(db, symbol, "1d", D1.endUnix + CLOSE_SETTLE_SECS);
+}
 
 describe("expectedBarCount at 15s", () => {
-  it("counts 5,520 bars for a 23h CME session-day", async () => {
-    const { expectedBarCount } = await import("../validator.js");
+  it("counts 5,520 bars for a 23h CME session-day", () => {
     expect(expectedBarCount(D1, "15s")).toBe(5520);
   });
 });
 
-describe("thin instruments (volume against the 1d bar)", () => {
-  it("accepts empty buckets when the day's volume matches its 1d bar", () => {
+describe("validateSessionDay against the day's 1d bar", () => {
+  it("passes empty buckets when the day's volume, high and low match its 1d bar", () => {
     const db = memDb();
-    const volume = seedWithHoles(db, "M6E", [0, 1, 2, 40], 880);
-    expect(volume).toBe(880);
+    const volume = seed15m(db, "M6E", [0, 1, 2, 40]);
+    recordDaily(db, "M6E", { volume });
     const r = validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW);
     expect(r.status).toBe("ok");
-    expect(r.missing.length).toBe(4);
+    expect(r.unverified).toBeUndefined();
+    expect(r.facts?.bars).toBe(88);
+  });
+
+  it("treats every instrument the same way", () => {
+    const db = memDb();
+    const volume = seed15m(db, "NQ", [0, 1, 2, 40]);
+    recordDaily(db, "NQ", { volume });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("ok");
   });
 
   it("absorbs drift between NT8's stores inside the tolerance", () => {
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40], 884);
-    expect(validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW).status).toBe("ok");
+    seed15m(db, "NQ", [0, 1, 2, 40]); // 880
+    recordDaily(db, "NQ", { volume: 884 });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("ok");
   });
 
-  it("rejects a day whose volume falls short of its 1d bar", () => {
+  it("fails a day whose volume falls short of its 1d bar", () => {
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40], 920);
-    const r = validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW);
+    seed15m(db, "NQ", [0, 1, 2, 40]); // 880
+    recordDaily(db, "NQ", { volume: 920 });
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
     expect(r.status).toBe("mismatch");
-    expect(r.note).toBe("volume 880 vs 920 on the 1d bar");
-    expect(r.needsDailyBar).toBeUndefined();
+    expect(r.note).toBe("volume 880 is 4.35% short of the 1d bar's 920");
   });
 
-  it("asks for the daily bar again when the cached one is short of the day's own bars", () => {
+  it("does not fail a day for holding more volume than its 1d bar", () => {
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40], 600);
-    const r = validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW);
+    seed15m(db, "NQ"); // 920
+    recordDaily(db, "NQ", { volume: 600 });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("ok");
+  });
+
+  it("fails a day whose high or low does not reach its 1d bar's", () => {
+    const db = memDb();
+    const volume = seed15m(db, "NQ");
+    recordDaily(db, "NQ", { volume, high: 2.25, low: 0.25 });
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
     expect(r.status).toBe("mismatch");
-    expect(r.needsDailyBar).toBe(true);
+    expect(r.note).toBe("high 2 is below the 1d bar's 2.25; low 0.5 is above the 1d bar's 0.25");
   });
 
-  it("does not ask again for a daily bar it accepts at the edge of the tolerance", () => {
+  it("compares high and low only between as-traded bars: other prices shift at every roll", () => {
+    // The 1d bar was fetched after a roll moved the day's back-adjusted prices up by 0.25.
+    for (const basis of ["back_adjusted", null]) {
+      const db = memDb();
+      const volume = seed15m(db, "NQ");
+      recordDaily(db, "NQ", { volume, high: 2.25, low: 0.75, basis });
+      expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status, `1d ${basis}`).toBe("ok");
+    }
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40], 2000);
-    // 2,010 against 2,000: exactly the tolerance.
-    db.prepare(
-      `UPDATE bars SET volume = volume + 1130
-        WHERE symbol = 'M6E' AND timeframe = '15m' AND timestamp = ?`,
-    ).run(D1.endUnix);
-    const r = validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW);
+    expectedCloseStamps(D1, "15m").forEach((t) => insert(db, "NQ", "15m", t, { basis: "back_adjusted" }));
+    recordDaily(db, "NQ", { volume: 920, high: 2.25, low: 0.75, basis: "back_adjusted" });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("ok");
+  });
+
+  it("still checks volume whatever the price basis", () => {
+    const db = memDb();
+    seed15m(db, "NQ", [0, 1, 2, 40]); // 880
+    recordDaily(db, "NQ", { volume: 920, basis: "back_adjusted" });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).note).toBe(
+      "volume 880 is 4.35% short of the 1d bar's 920",
+    );
+  });
+
+  it("tolerates float drift on the high and low", () => {
+    const db = memDb();
+    const volume = seed15m(db, "NQ");
+    insert(db, "NQ", "15m", D1.endUnix, { high: 88.07, low: 0.5, volume: 10 });
+    recordDaily(db, "NQ", { volume, high: 88.07000000000001, low: 0.49999999999999994 });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("ok");
+  });
+
+  it("is unverified when NT8 answered for the day and no 1d bar is cached", () => {
+    const db = memDb();
+    seed15m(db, "NQ", [0, 1, 2, 40]);
+    answer(db, "NQ", "15m", D1.endUnix + CLOSE_SETTLE_SECS);
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
     expect(r.status).toBe("ok");
-    expect(r.needsDailyBar).toBeUndefined();
+    expect(r.unverified).toBe(true);
   });
 
-  it("rejects a day with no 1d bar to check against", () => {
+  it("does not verify a day against a 1d bar NT8 has not answered for after the close", () => {
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40]);
-    const r = validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW);
+    const volume = seed15m(db, "NQ", [0, 1, 2, 40]);
+    answer(db, "NQ", "15m", D1.endUnix + CLOSE_SETTLE_SECS);
+    insert(db, "NQ", "1d", D1.endUnix, { volume });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW)).toMatchObject({ status: "ok", unverified: true });
+
+    answer(db, "NQ", "1d", D1.endUnix + 60); // answered, but before the settle margin
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW)).toMatchObject({ status: "ok", unverified: true });
+
+    insert(db, "NQ", "1d", D1.endUnix, { volume: volume / 2 }); // fetched mid-session
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW)).toMatchObject({ status: "ok", unverified: true });
+  });
+
+  it("still fails a day short of a 1d bar NT8 has not answered for: that bar can only understate it", () => {
+    const db = memDb();
+    seed15m(db, "NQ", [0, 1, 2, 40]); // 880
+    insert(db, "NQ", "1d", D1.endUnix, { volume: 920 });
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
     expect(r.status).toBe("mismatch");
-    expect(r.note).toContain("no 1d bar");
-    expect(r.needsDailyBar).toBe(true);
+    expect(r.note).toBe("volume 880 is 4.35% short of the 1d bar's 920");
   });
 
-  it("rejects a day cut off before the close even when the volumes agree", () => {
+  it("is unverified when NT8 answered for the 1d bar but sent none", () => {
     const db = memDb();
-    const cut = Array.from({ length: 32 }, (_, i) => 60 + i);
-    seedWithHoles(db, "M6E", cut, 600);
-    const r = validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW);
+    seed15m(db, "NQ");
+    answer(db, "NQ", "15m", D1.endUnix + CLOSE_SETTLE_SECS);
+    answer(db, "NQ", "1d", D1.endUnix + CLOSE_SETTLE_SECS);
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).unverified).toBe(true);
+  });
+
+  it("never passes an off-grid stamp", () => {
+    const db = memDb();
+    const volume = seed15m(db, "NQ");
+    insert(db, "NQ", "15m", D1.startUnix + 450);
+    recordDaily(db, "NQ", { volume: volume + 10 });
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
     expect(r.status).toBe("mismatch");
-    expect(r.note).toContain("before the session close");
+    expect(r.facts?.offGrid).toEqual([D1.startUnix + 450]);
   });
 
-  it("never tolerates an off-grid stamp", () => {
+  it("does not check an imported day against NT8's 1d bar", () => {
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40], 890);
-    db.prepare(
-      `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-       VALUES ('M6E', '15m', ?, 1, 2, 0.5, 1.5, 10)`,
-    ).run(D1.startUnix + 450);
-    expect(validateSessionDay(db, "M6E", { ...D1 }, "15m", NOW).status).toBe("mismatch");
+    const all = expectedCloseStamps(D1, "15m");
+    for (const t of all.slice(0, 40)) insert(db, "NQ", "15m", t, { source: "import:databento" });
+    recordDaily(db, "NQ", { volume: 920 });
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
+    expect(r.status).toBe("ok");
+    expect(r.unverified).toBeUndefined();
   });
 
-  it("leaves a liquid instrument exact on the same bars", () => {
+  it("passes a 1d day only once NT8 has answered for it after the close", () => {
     const db = memDb();
-    seedWithHoles(db, "NQ", [0, 1, 2, 40], 880);
-    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).status).toBe("mismatch");
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "1d", NOW).status).toBe("mismatch");
+    insert(db, "NQ", "1d", D1.endUnix, { volume: 1 }); // as a read during the session leaves it
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "1d", NOW)).toMatchObject({
+      status: "mismatch",
+      note: NOT_ANSWERED_NOTE,
+    });
+    answer(db, "NQ", "1d", D1.endUnix + CLOSE_SETTLE_SECS);
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "1d", NOW);
+    expect(r.status).toBe("ok");
+    expect(r.unverified).toBeUndefined();
+  });
+});
+
+describe("validateSessionDay: a day NT8 has not answered for since its close", () => {
+  // The last bucket is missing and the day is still within tolerance of its 1d bar.
+  function capturedBeforeTheClose(db: Database.Database): void {
+    const volume = seed15m(db, "NQ", [91]);
+    recordDaily(db, "NQ", { volume: volume + 2 });
+  }
+
+  it("fails, though its bars agree with the 1d bar", () => {
+    const db = memDb();
+    recordsBegan(db, D1.startUnix);
+    capturedBeforeTheClose(db);
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW)).toMatchObject({
+      status: "mismatch",
+      note: NOT_ANSWERED_NOTE,
+    });
   });
 
-  it("flags a 1d bar that holds less volume than the day's intraday bars", () => {
+  it("passes if it closed before the cache recorded answers", () => {
     const db = memDb();
-    seedWithHoles(db, "M6E", [0, 1, 2, 40], 600);
-    const stale = validateSessionDay(db, "M6E", { ...D1 }, "1d", NOW);
-    expect(stale.status).toBe("mismatch");
-    expect(stale.note).toContain("fetched before the close");
+    recordsBegan(db, D1.endUnix + 1);
+    capturedBeforeTheClose(db);
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
+    expect(r.status).toBe("ok");
+    expect(r.unverified).toBeUndefined();
+  });
 
-    db.prepare(`UPDATE bars SET volume = 880 WHERE symbol = 'M6E' AND timeframe = '1d'`).run();
-    expect(validateSessionDay(db, "M6E", { ...D1 }, "1d", NOW).status).toBe("ok");
+  it("does not pass such a day without a 1d bar NT8 answered for", () => {
+    const db = memDb();
+    recordsBegan(db, D1.endUnix + 1);
+    const volume = seed15m(db, "NQ");
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).note).toBe(NOT_ANSWERED_NOTE);
+    insert(db, "NQ", "1d", D1.endUnix, { volume });
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).note).toBe(NOT_ANSWERED_NOTE);
+  });
+});
+
+describe("validateSessionDay: what NT8 answered for", () => {
+  it("marks a day NT8 answered for whole after its close", () => {
+    const db = memDb();
+    seed15m(db, "NQ");
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).answered).toBeUndefined();
+    answer(db, "NQ", "15m", D1.endUnix + CLOSE_SETTLE_SECS);
+    expect(validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW).answered).toBe(true);
+  });
+
+  it("says an empty day was never fetched when NT8 has not answered for it", () => {
+    const r = validateSessionDay(memDb(), "NQ", { ...D1 }, "15m", NOW);
+    expect(r.status).toBe("mismatch");
+    expect(r.note).toBe(NOT_ANSWERED_NOTE);
+  });
+
+  it("says so when NT8's answer for the day held no bars", () => {
+    const db = memDb();
+    answer(db, "NQ", "15m", D1.endUnix + CLOSE_SETTLE_SECS);
+    const r = validateSessionDay(db, "NQ", { ...D1 }, "15m", NOW);
+    expect(r.status).toBe("mismatch");
+    expect(r.note).toBe("NinjaTrader answered for this day after its close with no bars");
   });
 });

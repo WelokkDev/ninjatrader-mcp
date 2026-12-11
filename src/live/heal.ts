@@ -31,10 +31,8 @@ export const TF_SECS: Record<LiveTimeframe, number> = {
  * Minimum LONGEST CONTIGUOUS RUN of missing buckets (seconds) before a gap
  * triggers a heal (see longestMissingRunSecs). 0 = always heal.
  *
- * Deliberately BELOW the validator's own "still ok" ceilings
- * (SPARSE_TOLERANCE.maxGapSeconds) — healing a lull costs one request,
- * missing an outage costs silent data loss. Sub-15s values are unverified
- * estimates; retune via `npm run audit-bars` once real data is cached.
+ * Healing a lull costs one request, missing an outage costs silent data
+ * loss. Sub-15s values are unverified estimates.
  */
 export const GAP_MIN_SPAN_SECS: Record<LiveTimeframe, number> = {
   "1s": 180,

@@ -5,11 +5,14 @@ import { getInstrumentConfig } from "../sessions/registry.js";
 import { loadCalendar } from "../sessions/calendar.js";
 import { sessionDaysOverlapping } from "../sessions/session-day.js";
 import { frontContractFor } from "./contracts.js";
-import { SECONDS_PER_TIMEFRAME } from "./validator.js";
+import { SECONDS_PER_TIMEFRAME } from "../constants.js";
 import { UNATTESTED_CONTRACT } from "../../db/schema.js";
 
 // The provider's last bars of a session can land a little after its close.
 export const CLOSE_SETTLE_SECS = 300;
+
+// The one basis whose prices compare across fetches: back-adjusted prices shift at every roll.
+export const AS_TRADED = "as_traded";
 
 export interface DayFacts {
   bars: number;
@@ -22,6 +25,10 @@ export interface DayFacts {
   gapSecs: number;
   /** The stamp that stretch starts after: a bar's, or the session open. */
   gapFrom: number;
+  /** Stamps off the session's close-stamp grid. */
+  offGrid: number[];
+  /** The price basis every bar carries; null when unknown or mixed. */
+  priceBasis: string | null;
 }
 
 export function measureSessionDay(
@@ -34,13 +41,13 @@ export function measureSessionDay(
     timeframe === "1d" ? day.endUnix - day.startUnix : SECONDS_PER_TIMEFRAME[timeframe];
   const rows = db
     .prepare(
-      `SELECT timestamp, high, low, volume FROM candles
+      `SELECT timestamp, high, low, volume, price_basis FROM candles
         WHERE symbol = ? AND timeframe = ? AND timestamp > ? AND timestamp <= ?
         ORDER BY timestamp ASC`,
     )
     .raw()
     .iterate(symbol, timeframe, day.startUnix, day.endUnix) as IterableIterator<
-    [number, number, number, number]
+    [number, number, number, number, string | null]
   >;
 
   const facts: DayFacts = {
@@ -52,9 +59,16 @@ export function measureSessionDay(
     lastTs: null,
     gapSecs: 0,
     gapFrom: day.startUnix,
+    offGrid: [],
+    priceBasis: null,
   };
   let prev = day.startUnix;
-  for (const [ts, high, low, volume] of rows) {
+  for (const [ts, high, low, volume, basis] of rows) {
+    if (facts.bars === 0) facts.priceBasis = basis;
+    else if (basis !== facts.priceBasis) facts.priceBasis = null;
+    if (ts !== day.endUnix && (timeframe === "1d" || (ts - day.startUnix) % period !== 0)) {
+      facts.offGrid.push(ts);
+    }
     if (ts - prev - period > facts.gapSecs) {
       facts.gapSecs = ts - prev - period;
       facts.gapFrom = prev;
@@ -135,7 +149,7 @@ export function answeredWhole(
   const row = db
     .prepare(
       `SELECT answered_at AS answeredAt, request_from AS requestFrom,
-              request_to AS requestTo, contract
+              request_to AS requestTo, day_end AS dayEnd, contract
          FROM day_records WHERE symbol = ? AND timeframe = ? AND session_day = ?`,
     )
     .get(symbol, timeframe, day.label) as
@@ -143,6 +157,7 @@ export function answeredWhole(
         answeredAt: number | null;
         requestFrom: number | null;
         requestTo: number | null;
+        dayEnd: number;
         contract: string;
       }
     | undefined;
@@ -153,6 +168,39 @@ export function answeredWhole(
     row.requestFrom <= day.startUnix &&
     row.requestTo >= day.endUnix &&
     row.answeredAt >= day.endUnix + CLOSE_SETTLE_SECS &&
+    // A 1d bar is stamped at the day's close: an answer for another close left it outside the day.
+    (timeframe !== "1d" || row.dayEnd === day.endUnix) &&
     row.contract === (frontContractFor(db, symbol, day.label)?.contract ?? UNATTESTED_CONTRACT)
   );
+}
+
+/**
+ * When this cache began recording NT8's answers. A day that closed before it
+ * was cached without one; any later day can have been captured mid-session.
+ */
+export function recordsBeganAt(db: Database): number {
+  const row = db
+    .prepare(`SELECT applied_at AS at FROM schema_migrations WHERE name = 'day_records_started'`)
+    .get() as { at: number } | undefined;
+  return row?.at ?? 0;
+}
+
+export interface DailyBar {
+  volume: number;
+  high: number;
+  low: number;
+  priceBasis: string | null;
+  /** NT8 answered for it whole after the close. Without that it may be a bar fetched mid-session. */
+  recorded: boolean;
+}
+
+export function dailyBarFor(db: Database, symbol: string, day: SessionDay): DailyBar | null {
+  const row = db
+    .prepare(
+      `SELECT volume, high, low, price_basis AS priceBasis FROM candles
+        WHERE symbol = ? AND timeframe = '1d' AND timestamp > ? AND timestamp <= ?
+        ORDER BY timestamp DESC LIMIT 1`,
+    )
+    .get(symbol, day.startUnix, day.endUnix) as Omit<DailyBar, "recorded"> | undefined;
+  return row ? { ...row, recorded: answeredWhole(db, symbol, "1d", day) } : null;
 }

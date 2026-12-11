@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { initializeSchema } from "../../db/schema.js";
 import { PrefetchManager, type BridgeRequest } from "../../core/cache/prefetch.js";
 import { createPrefetchToolHandlers } from "../prefetch-candles.js";
+import { CLOSE_SETTLE_SECS, recordAnsweredDays } from "../../core/cache/day-records.js";
 import type { SessionDay } from "../../core/sessions/types.js";
 
 const unix = (y: number, mo1: number, d: number, h: number): number =>
@@ -22,12 +23,17 @@ function memDb() {
   return db;
 }
 
+// A day as a fetch after its close leaves it: every bar, and NT8's answer on record.
 function seed15m(db: Database.Database, day: { startUnix: number; endUnix: number }): void {
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
      VALUES ('NQ', '15m', ?, 1, 2, 0.5, 1.5, 10)`,
   );
   for (let t = day.startUnix + 900; t <= day.endUnix; t += 900) stmt.run(t);
+  recordAnsweredDays(db, {
+    symbol: "NQ", timeframe: "15m", from: day.startUnix, to: day.endUnix,
+    answeredAt: day.endUnix + CLOSE_SETTLE_SECS,
+  });
 }
 
 function healingRequest(db: Database.Database): BridgeRequest {

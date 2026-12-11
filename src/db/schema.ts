@@ -324,6 +324,12 @@ export function initializeSchema(db: Database.Database): void {
   ensureColumn(db, "order_submissions", "oco_group", "TEXT");
   ensureColumn(db, "trades", "account", "TEXT");
   ensureColumn(db, "trades", "filled_quantity", "REAL");
+  // When this cache began recording NT8's answers (see recordsBeganAt): its
+  // first one if it already holds some, now otherwise.
+  db.prepare(
+    `INSERT OR IGNORE INTO schema_migrations (name, applied_at)
+     VALUES ('day_records_started', COALESCE((SELECT MIN(answered_at) FROM day_records), ?))`,
+  ).run(Math.floor(Date.now() / 1000));
 }
 
 // The table once also held a backtest engine's trades, in columns the import

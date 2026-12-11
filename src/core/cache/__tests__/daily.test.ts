@@ -13,6 +13,7 @@ import {
 } from "../validator.js";
 import { expectedRawGrid } from "../purge.js";
 import { classifySessionDay } from "../fill.js";
+import { CLOSE_SETTLE_SECS, recordAnsweredDays } from "../day-records.js";
 import { ingestCandles } from "../../../bridge/ingest.js";
 import { CME_US_INDEX_FUTURES_ETH } from "../../sessions/templates.js";
 import { makeSessionDayResolver } from "../../sessions/session-day.js";
@@ -57,6 +58,10 @@ describe("1d cache geometry", () => {
     db.prepare(
       `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume) VALUES ('NQ','1d',?,1,2,0.5,1.5,10)`,
     ).run(D1.endUnix);
+    recordAnsweredDays(db, {
+      symbol: "NQ", timeframe: "1d", from: D1.startUnix, to: D1.endUnix,
+      answeredAt: D1.endUnix + CLOSE_SETTLE_SECS,
+    });
     expect(validateSessionDay(db, "NQ", D1, "1d", NOW).status).toBe("ok");
     expect(classifySessionDay(db, "NQ", D1, "1d", NOW)).toBe("complete");
   });
@@ -71,8 +76,7 @@ describe("1d cache geometry", () => {
     );
     const r = validateSessionDay(db, "NQ", D1, "1d", NOW);
     expect(r.status).toBe("mismatch");
-    expect(r.missing).toEqual([D1.endUnix]);
-    expect(r.extra).toEqual([D1.startUnix + 3600]);
+    expect(r.facts?.offGrid).toEqual([D1.startUnix + 3600]);
   });
 
   it("skips an in-progress day rather than calling it incomplete", () => {
@@ -143,11 +147,17 @@ describe("normalizeDailyStamps", () => {
 
 // ── reconciliation ───────────────────────────────────────────────────────────
 
-// A full 23h session-day of 15m bars (92 stamps) with a known OHLC envelope.
-function seed15m(db: Database.Database, day: typeof D1): void {
+// A full 23h session-day of 15m bars (92 stamps) with a known OHLC envelope,
+// answered whole by NT8 after the close unless `answered` is false.
+function seed15m(
+  db: Database.Database,
+  day: typeof D1,
+  answered = true,
+  basis: string | null = "as_traded",
+): void {
   const stmt = db.prepare(
-    `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-     VALUES ('NQ','15m',?,?,?,?,?,10)`,
+    `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume, price_basis)
+     VALUES ('NQ','15m',?,?,?,?,?,10,?)`,
   );
   for (let i = 1; i <= 92; i++) {
     const isFirst = i === 1;
@@ -158,7 +168,17 @@ function seed15m(db: Database.Database, day: typeof D1): void {
       isLast ? 21500 : 21100, // session high on the last bar
       isFirst ? 20800 : 20900, // session low on the first bar
       isLast ? 21400 : 21050, // session close on the last bar
+      basis,
     );
+  }
+  if (answered) {
+    recordAnsweredDays(db, {
+      symbol: "NQ",
+      timeframe: "15m",
+      from: day.startUnix,
+      to: day.endUnix,
+      answeredAt: day.endUnix + CLOSE_SETTLE_SECS,
+    });
   }
 }
 
@@ -170,6 +190,7 @@ describe("reconcileDailyAgainstIntraday", () => {
       db, "NQ", D1,
       bar(D1.endUnix, { open: 21000, high: 21500, low: 20800, close: 21400 }),
       NOW,
+      "as_traded",
     );
     expect(r.against).toBe("15m");
     expect(r.mismatches).toEqual([]);
@@ -184,9 +205,22 @@ describe("reconcileDailyAgainstIntraday", () => {
       db, "NQ", D1,
       bar(D1.endUnix, { open: 22000, high: 22500, low: 21800, close: 22400 }),
       NOW,
+      "as_traded",
     );
     expect(r.against).toBe("15m");
-    expect(r.mismatches.map((m) => m.field).sort()).toEqual(["close", "high", "low", "open"]);
+    expect(r.mismatches.map((m) => m.field).sort()).toEqual(["high", "low", "open"]);
+  });
+
+  it("does not compare the close: NT8's daily close is the settlement price", () => {
+    const db = memDb();
+    seed15m(db, D1);
+    const r = reconcileDailyAgainstIntraday(
+      db, "NQ", D1,
+      bar(D1.endUnix, { open: 21000, high: 21500, low: 20800, close: 21399.75 }),
+      NOW,
+      "as_traded",
+    );
+    expect(r.mismatches).toEqual([]);
   });
 
   it("singles out an open-only disagreement", () => {
@@ -196,21 +230,38 @@ describe("reconcileDailyAgainstIntraday", () => {
       db, "NQ", D1,
       bar(D1.endUnix, { open: 20999, high: 21500, low: 20800, close: 21400 }),
       NOW,
+      "as_traded",
     );
     expect(r.mismatches).toEqual([{ field: "open", daily: 20999, intraday: 21000 }]);
   });
 
-  it("stays silent when no intraday TF is completely cached", () => {
+  it("stays silent when NT8 has answered for no intraday TF of the day", () => {
     const db = memDb();
-    const r = reconcileDailyAgainstIntraday(db, "NQ", D1, bar(D1.endUnix), NOW);
+    expect(reconcileDailyAgainstIntraday(db, "NQ", D1, bar(D1.endUnix), NOW, "as_traded").against).toBeNull();
+    seed15m(db, D1, false);
+    const r = reconcileDailyAgainstIntraday(db, "NQ", D1, bar(D1.endUnix), NOW, "as_traded");
     expect(r.against).toBeNull();
     expect(r.mismatches).toEqual([]);
+  });
+
+  it("stays silent unless both sides are as-traded: other prices shift at every roll", () => {
+    const daily = bar(D1.endUnix, { open: 22000, high: 22500, low: 21800 });
+    const asTraded = memDb();
+    seed15m(asTraded, D1);
+    expect(reconcileDailyAgainstIntraday(asTraded, "NQ", D1, daily, NOW, "back_adjusted").against).toBeNull();
+    expect(reconcileDailyAgainstIntraday(asTraded, "NQ", D1, daily, NOW, null).against).toBeNull();
+
+    for (const basis of ["back_adjusted", null]) {
+      const db = memDb();
+      seed15m(db, D1, true, basis);
+      expect(reconcileDailyAgainstIntraday(db, "NQ", D1, daily, NOW, "as_traded").against).toBeNull();
+    }
   });
 
   it("does not check an in-progress session-day", () => {
     const db = memDb();
     seed15m(db, D1);
-    const r = reconcileDailyAgainstIntraday(db, "NQ", D1, bar(D1.endUnix), D1.endUnix - 60);
+    const r = reconcileDailyAgainstIntraday(db, "NQ", D1, bar(D1.endUnix), D1.endUnix - 60, "as_traded");
     expect(r.against).toBeNull();
   });
 });
@@ -227,7 +278,7 @@ describe("ingestCandles at 1d", () => {
       "NQ", "1d",
       [bar(unix(2026, 5, 4, 4), { open: 21000, high: 21500, low: 20800, close: 21400 })],
       db,
-      { mode: "day-refill", nowUnix: NOW },
+      { mode: "day-refill", nowUnix: NOW, priceBasis: "as_traded" },
     );
     errs.mockRestore();
 
@@ -237,7 +288,7 @@ describe("ingestCandles at 1d", () => {
       .prepare(`SELECT timestamp, open FROM candles WHERE timeframe = '1d'`)
       .all() as Array<{ timestamp: number; open: number }>;
     expect(rows).toEqual([{ timestamp: D1.endUnix, open: 21000 }]);
-    expect(validateSessionDay(db, "NQ", D1, "1d", NOW).status).toBe("ok");
+    expect(validateSessionDay(db, "NQ", D1, "1d", NOW).facts).toMatchObject({ bars: 1, offGrid: [] });
   });
 
   it("reports a mismatch instead of silently trusting a mis-filed day", () => {
@@ -248,7 +299,7 @@ describe("ingestCandles at 1d", () => {
       "NQ", "1d",
       [bar(D1.endUnix, { open: 22000, high: 22500, low: 21800, close: 22400 })],
       db,
-      { mode: "day-refill", nowUnix: NOW },
+      { mode: "day-refill", nowUnix: NOW, priceBasis: "as_traded" },
     );
     const logged = errs.mock.calls.map((c) => String(c[0])).join("\n");
     errs.mockRestore();

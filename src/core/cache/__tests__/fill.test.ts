@@ -33,6 +33,22 @@ const NOW = unix(2026, 6, 1, 0);
 const intradayCalls = (request: { mock: { calls: unknown[][] } }) =>
   request.mock.calls.filter((c) => (c[1] as { timeframe?: string }).timeframe !== "1d");
 
+/** A 1d bar NT8 answered for after the close: the bar a day is judged against. */
+function recordDaily(
+  db: Database.Database,
+  symbol: string,
+  day: (typeof DAYS)[number],
+  volume: number,
+): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
+     VALUES (?, '1d', ?, 1, 2, 0.5, 1.5, ?)`,
+  ).run(symbol, day.endUnix, volume);
+  recordAnsweredDays(db, {
+    symbol, timeframe: "1d", from: day.startUnix, to: day.endUnix, answeredAt: day.endUnix + CLOSE_SETTLE_SECS,
+  });
+}
+
 function classify(classes: Array<DayClassification["class"]>): DayClassification[] {
   return classes.map((cls, i) => ({ day: DAYS[i], class: cls }));
 }
@@ -50,6 +66,11 @@ describe("planFetchWindows (per-day, no merging)", () => {
   it("skips complete days entirely", () => {
     const windows = planFetchWindows(classify(["empty", "complete", "in_progress"]));
     expect(windows.map((w) => w.labels)).toEqual([["2026-05-04"], ["2026-05-06"]]);
+  });
+
+  it("skips flagged days: NT8 already answered for them", () => {
+    const windows = planFetchWindows(classify(["flagged", "partial", "flagged"]));
+    expect(windows.map((w) => w.labels)).toEqual([["2026-05-05"]]);
   });
 
   it("keeps per-day windows for every intraday TF", () => {
@@ -266,12 +287,11 @@ describe("ensureCached fetch loop", () => {
         { isConnected: () => true, request }, nowUnix,
       );
 
-    it("is asked for in one request for an instrument judged by its bars", async () => {
+    it("is asked for in one request covering the range, before the days", async () => {
       const db = new Database(":memory:");
       initializeSchema(db);
       const request = barless(db, true);
-      const result = await fetchRange(db, request);
-      expect(result.dailyRequested).toBe(true);
+      await fetchRange(db, request);
       expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["1d", "5m", "5m", "5m"]);
       expect(request.mock.calls[0][1]).toMatchObject({
         from: DAYS[0].startUnix,
@@ -285,8 +305,7 @@ describe("ensureCached fetch loop", () => {
       const request = barless(db, true);
       await fetchRange(db, request);
       request.mockClear();
-      const result = await fetchRange(db, request);
-      expect(result.dailyRequested).toBe(false);
+      await fetchRange(db, request);
       expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["5m", "5m", "5m"]);
     });
 
@@ -374,22 +393,29 @@ describe("sparse 15s days through classify and early-close observation", () => {
     })();
   }
 
-  it("classifies a scattered-sparse closed 15s day as complete, a gapped one as partial", () => {
+  it("classifies a sparse closed 15s day by its 1d bar, not by its empty buckets", () => {
+    const all = expectedCloseStamps(DAYS[0], "15s");
+    const hole = all.slice(2000, 2240); // an hour with no bars
     const db = new Database(":memory:");
     initializeSchema(db);
-    const all = expectedCloseStamps(DAYS[0], "15s");
-    seed15s(db, DAYS[0], all.filter((_, i) => i % 200 === 199)); // 27 isolated
+    // The day closed before this cache recorded answers, so its 1d bar can vouch for it.
+    db.prepare(`UPDATE schema_migrations SET applied_at = ? WHERE name = 'day_records_started'`).run(NOW);
+    seed15s(db, DAYS[0], hole);
+    expect(classifySessionDay(db, "NQ", DAYS[0], "15s", NOW)).toBe("partial");
+
+    recordDaily(db, "NQ", DAYS[0], (all.length - hole.length) * 10);
     expect(classifySessionDay(db, "NQ", DAYS[0], "15s", NOW)).toBe("complete");
-    const gapped = new Database(":memory:");
-    initializeSchema(gapped);
-    seed15s(gapped, DAYS[0], all.slice(2000, 2012)); // 3-minute hole
-    expect(classifySessionDay(gapped, "NQ", DAYS[0], "15s", NOW)).toBe("partial");
+
+    const short = new Database(":memory:");
+    initializeSchema(short);
+    seed15s(short, DAYS[0], hole);
+    recordDaily(short, "NQ", DAYS[0], all.length * 10);
+    expect(classifySessionDay(short, "NQ", DAYS[0], "15s", NOW)).toBe("partial");
   });
 
-  it("never reclassifies an imported day, however broken its geometry", () => {
-    // A 3-minute hole — would classify "partial" and trigger a refetch.
+  it("never reclassifies an imported day, however short of its 1d bar", () => {
     const all = expectedCloseStamps(DAYS[0], "15s");
-    const hole = all.slice(2000, 2012);
+    const hole = all.slice(2000, 2240);
 
     for (const [source, expected] of [
       ["databento", "complete"],
@@ -399,7 +425,8 @@ describe("sparse 15s days through classify and early-close observation", () => {
       const db = new Database(":memory:");
       initializeSchema(db);
       seed15s(db, DAYS[0], hole);
-      db.prepare(`UPDATE candles SET source = ? WHERE symbol = 'NQ'`).run(source);
+      recordDaily(db, "NQ", DAYS[0], all.length * 10);
+      db.prepare(`UPDATE candles SET source = ? WHERE symbol = 'NQ' AND timeframe = '15s'`).run(source);
       expect(classifySessionDay(db, "NQ", DAYS[0], "15s", NOW), `source=${source}`).toBe(expected);
     }
   });
@@ -436,6 +463,67 @@ describe("sparse 15s days through classify and early-close observation", () => {
   });
 });
 
+describe("a closed day NT8 has not answered for since its close", () => {
+  const bar = (db: Database.Database) =>
+    db.prepare(
+      `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
+       VALUES ('NQ', ?, ?, 1, 2, 0.5, 1.5, ?)`,
+    );
+  const fetchDay = (db: Database.Database, timeframe: Timeframe, request: EnsureCachedDeps["request"]) =>
+    ensureCached(
+      db, "NQ", DAYS[0].startUnix, DAYS[0].endUnix, timeframe, CME_US_INDEX_FUTURES_ETH,
+      { isConnected: () => true, request }, NOW,
+    );
+
+  it("is fetched once, though the bars a read before the close left agree with its 1d bar", async () => {
+    const db = new Database(":memory:");
+    initializeSchema(db);
+    db.prepare(`UPDATE schema_migrations SET applied_at = 0 WHERE name = 'day_records_started'`).run();
+    const stamps = expectedCloseStamps(DAYS[0], "15m");
+    for (const t of stamps.slice(0, -1)) bar(db).run("15m", t, 10); // read before the last bucket closed
+    recordDaily(db, "NQ", DAYS[0], 912); // 910 cached: inside the tolerance
+    const request = vi.fn(async (_type: string, payload: Record<string, unknown>) => {
+      bar(db).run("15m", stamps[stamps.length - 1], 2);
+      recordAnsweredDays(db, {
+        symbol: "NQ", timeframe: "15m", from: payload.from as number, to: payload.to as number,
+        answeredAt: NOW, dataSource: "Rithmic",
+      });
+      return {};
+    });
+
+    expect(classifySessionDay(db, "NQ", DAYS[0], "15m", NOW)).toBe("partial");
+    await fetchDay(db, "15m", request);
+    expect(request.mock.calls.map((c) => c[1].timeframe)).toEqual(["15m"]);
+    expect(classifySessionDay(db, "NQ", DAYS[0], "15m", NOW)).toBe("complete");
+
+    request.mockClear();
+    await fetchDay(db, "15m", request);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("asks again for a 1d bar that a read during the session left", async () => {
+    const db = new Database(":memory:");
+    initializeSchema(db);
+    bar(db).run("1d", DAYS[0].endUnix, 100);
+    const request = vi.fn(async (_type: string, payload: Record<string, unknown>) => {
+      bar(db).run("1d", DAYS[0].endUnix, 900);
+      recordAnsweredDays(db, {
+        symbol: "NQ", timeframe: "1d", from: payload.from as number, to: payload.to as number,
+        answeredAt: NOW, dataSource: "Rithmic",
+      });
+      return {};
+    });
+
+    expect(classifySessionDay(db, "NQ", DAYS[0], "1d", NOW)).toBe("partial");
+    await fetchDay(db, "1d", request);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(classifySessionDay(db, "NQ", DAYS[0], "1d", NOW)).toBe("complete");
+    expect(
+      db.prepare(`SELECT volume FROM candles WHERE symbol = 'NQ' AND timeframe = '1d'`).get(),
+    ).toEqual({ volume: 900 });
+  });
+});
+
 describe("assessSessionDay", () => {
   function seed5m(db: Database.Database, stamps: readonly number[]): void {
     const stmt = db.prepare(
@@ -445,26 +533,54 @@ describe("assessSessionDay", () => {
     for (const t of stamps) stmt.run(t);
   }
 
+  const answer5m = (db: Database.Database, day: (typeof DAYS)[number]) =>
+    recordAnsweredDays(db, {
+      symbol: "NQ", timeframe: "5m", from: day.startUnix, to: day.endUnix, answeredAt: day.endUnix + CLOSE_SETTLE_SECS,
+    });
+
   it("keeps the validation behind the verdict", () => {
     const db = new Database(":memory:");
     initializeSchema(db);
     const all = expectedCloseStamps(DAYS[0], "5m");
     seed5m(db, all.slice(0, 100));
+    recordDaily(db, "NQ", DAYS[0], all.length * 10);
 
     const partial = assessSessionDay(db, "NQ", DAYS[0], "5m", NOW);
     expect(partial.class).toBe("partial");
     expect(partial.validation?.status).toBe("mismatch");
-    expect(partial.validation?.missing).toEqual(all.slice(100));
+    expect(partial.validation?.note).toContain("short of the 1d bar's 2760");
+    expect(partial.validation?.facts?.bars).toBe(100);
 
     expect(assessSessionDay(db, "NQ", DAYS[1], "5m", NOW)).toMatchObject({
       day: DAYS[1],
       class: "empty",
-      validation: { status: "mismatch", actual: [] },
+      validation: { status: "mismatch", facts: { bars: 0 } },
     });
     expect(assessSessionDay(db, "NQ", DAYS[1], "5m", DAYS[1].startUnix + 60)).toMatchObject({
       class: "in_progress",
       validation: { status: "skipped" },
     });
+  });
+
+  it("flags a day NT8 already answered for that still fails, rather than refetching it", () => {
+    const db = new Database(":memory:");
+    initializeSchema(db);
+    const all = expectedCloseStamps(DAYS[0], "5m");
+    seed5m(db, all.slice(0, 100));
+    recordDaily(db, "NQ", DAYS[0], all.length * 10);
+    answer5m(db, DAYS[0]);
+    expect(assessSessionDay(db, "NQ", DAYS[0], "5m", NOW).class).toBe("flagged");
+
+    answer5m(db, DAYS[1]); // answered with no bars
+    expect(assessSessionDay(db, "NQ", DAYS[1], "5m", NOW).class).toBe("flagged");
+  });
+
+  it("still refetches an answered day holding off-grid bars", () => {
+    const db = new Database(":memory:");
+    initializeSchema(db);
+    seed5m(db, [...expectedCloseStamps(DAYS[0], "5m"), DAYS[0].startUnix + 7]);
+    answer5m(db, DAYS[0]);
+    expect(assessSessionDay(db, "NQ", DAYS[0], "5m", NOW).class).toBe("partial");
   });
 
   it("judges an imported day complete without validating it", () => {
@@ -497,10 +613,10 @@ describe("ensureCached window budget", () => {
     return { request, run };
   }
 
-  it("refuses a plan over the budget whole, fetching nothing", async () => {
+  it("refuses a plan over the budget whole, fetching only the 1d bars it judged the days by", async () => {
     const { request, run } = coldRange(true, 2);
     const result = await run();
-    expect(request).not.toHaveBeenCalled();
+    expect(request.mock.calls.map((c) => (c as unknown[])[1])).toMatchObject([{ timeframe: "1d" }]);
     expect(result.refusedWindows).toBe(3);
     expect(result.windowsFetched).toBe(0);
     expect(result.windowsFailed).toBe(0);

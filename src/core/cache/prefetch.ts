@@ -5,19 +5,23 @@ import { loadCalendar } from "../sessions/calendar.js";
 import { sessionDayRange } from "../sessions/session-day.js";
 import { tradingHoursFields } from "../sessions/nt8-hours.js";
 import {
+  assessSessionDay,
   classifySessionDay,
   candleFetchTimeoutMs,
   DAILY_FETCH_BATCH_DAYS,
-  fetchMissingDailyBars,
   fetchUnrecordedDailyBars,
   withCandleTimeoutHint,
+  type DayClassification,
+  type SessionDayClass,
 } from "./fill.js";
-import { expectedBarCount, mayNeedDailyBar, validateSessionDay } from "./validator.js";
+import { expectedBarCount, NOT_ANSWERED_NOTE, validateSessionDay } from "./validator.js";
 import {
   contractEventsFor,
   describeContractEvent,
   servesMixedContracts,
 } from "./contracts.js";
+import { CLOSE_SETTLE_SECS } from "./day-records.js";
+import { isSimulatedFeed } from "../../bridge/data-source.js";
 
 // PrefetchManager — the single owner of NT8 history traffic.
 //
@@ -81,6 +85,9 @@ interface Job {
   alreadyComplete: string[];
   durationsMs: number[];
   expectedBarsToFetch: number;
+  refetch: boolean;
+  /** End of the last batched 1d request; a refetch job's days up to it were answered. */
+  dailyFetchedThrough: number;
 }
 
 export interface PrefetchJobSnapshot {
@@ -112,11 +119,21 @@ export interface StartJobArgs {
   days: SessionDay[];
   template: SessionTemplate;
   owner?: string;
+  /** Fetch every closed day again, complete or flagged; imported days excepted. */
+  refetch?: boolean;
 }
 
 export interface CancelOptions {
   by?: string;
   force?: boolean;
+}
+
+function flaggedError(c: DayClassification): string {
+  return (
+    `NinjaTrader already answered for this day after its close and it does not verify — ` +
+    `${c.validation?.note ?? "unknown reason"}. Not fetched again automatically; ` +
+    `prefetch_candles with refetch: true asks again.`
+  );
 }
 
 const MAX_RETAINED_TERMINAL_JOBS = 20;
@@ -188,12 +205,20 @@ export class PrefetchManager {
     }
 
     const nowSec = Math.floor(this.nowMs() / 1000);
+    const refetch = args.refetch === true;
     const alreadyComplete: string[] = [];
+    const flagged: JobDay[] = [];
     const toFetch: SessionDay[] = [];
     for (const day of args.days) {
-      const cls = classifySessionDay(this.deps.db, args.symbol, day, args.rawTimeframe, nowSec);
-      if (cls === "complete") alreadyComplete.push(day.label);
-      else toFetch.push(day);
+      const c = assessSessionDay(this.deps.db, args.symbol, day, args.rawTimeframe, nowSec);
+      // An imported day comes back without a validation and is never refetched.
+      if (c.class === "complete" && (!refetch || c.validation === undefined)) {
+        alreadyComplete.push(day.label);
+      } else if (c.class === "flagged" && !refetch) {
+        flagged.push({ day, state: "failed", error: flaggedError(c) });
+      } else {
+        toFetch.push(day);
+      }
     }
 
     // One owner per (symbol, timeframe, day) — overlapping jobs would
@@ -226,14 +251,19 @@ export class PrefetchManager {
       template: args.template,
       createdAtMs: this.nowMs(),
       finishedAtMs: null,
-      state: toFetch.length > 0 ? "running" : "completed",
-      days: toFetch.map((day) => ({ day, state: "pending" as DayState })),
+      state:
+        toFetch.length > 0 ? "running" : flagged.length > 0 ? "completed_with_failures" : "completed",
+      days: [...flagged, ...toFetch.map((day) => ({ day, state: "pending" as DayState }))].sort(
+        (a, b) => a.day.startUnix - b.day.startUnix,
+      ),
       alreadyComplete,
       durationsMs: [],
       expectedBarsToFetch: toFetch.reduce(
         (acc, d) => acc + expectedBarCount(d, args.rawTimeframe),
         0,
       ),
+      refetch,
+      dailyFetchedThrough: 0,
     };
     this.jobs.set(id, job);
     this.pruneTerminal();
@@ -243,7 +273,9 @@ export class PrefetchManager {
       this.settle(id);
     } else {
       const queue = this.lo.get(job.owner) ?? [];
-      for (const d of job.days) queue.push(() => this.executeDay(job, d));
+      for (const d of job.days) {
+        if (d.state === "pending") queue.push(() => this.executeDay(job, d));
+      }
       this.lo.set(job.owner, queue);
       void this.pump();
     }
@@ -351,23 +383,9 @@ export class PrefetchManager {
       }
     };
 
-    const wantsDailyBar = mayNeedDailyBar(job.symbol, job.rawTimeframe);
-    const dailyBarFor = (nowSec: number): Promise<void> =>
-      fetchMissingDailyBars(
-        this.deps.db,
-        job.symbol,
-        [freshDay()],
-        job.rawTimeframe,
-        job.template,
-        this.deps.request,
-        nowSec,
-        this.dailyBatchEnd(job, d, nowSec),
-      );
-
     {
       const nowSec = Math.floor(this.nowMs() / 1000);
-      if (wantsDailyBar) await dailyBarFor(nowSec);
-      if (job.rawTimeframe !== "1d" && !this.isCancelled(job)) {
+      if (job.rawTimeframe !== "1d") {
         await fetchUnrecordedDailyBars(
           this.deps.db, job.symbol, [freshDay()], job.rawTimeframe, job.template,
           this.deps.request, nowSec, this.dailyBatchEnd(job, d, nowSec),
@@ -378,13 +396,14 @@ export class PrefetchManager {
         this.finalizeIfDone(job);
         return;
       }
-      if (
-        classifySessionDay(this.deps.db, job.symbol, freshDay(), job.rawTimeframe, nowSec) ===
-        "complete"
-      ) {
-        d.state = "skipped";
-        this.finalizeIfDone(job);
-        return;
+      if (!job.refetch) {
+        const c = assessSessionDay(this.deps.db, job.symbol, freshDay(), job.rawTimeframe, nowSec);
+        if (c.class === "complete" || c.class === "flagged") {
+          d.state = c.class === "complete" ? "skipped" : "failed";
+          if (c.class === "flagged") d.error = flaggedError(c);
+          this.finalizeIfDone(job);
+          return;
+        }
       }
     }
 
@@ -394,45 +413,48 @@ export class PrefetchManager {
       // A session-day holds ONE daily bar, so fetching day-by-day would be one
       // round-trip per bar. Widen the request to cover the next batch of this
       // job's still-pending days; when their turn comes they classify complete
-      // and self-skip, so a 200-day daily job costs ~2 requests, not 200.
-      const to = job.rawTimeframe === "1d" ? this.dailyBatchEnd(job, d) : d.day.endUnix;
-      await this.deps.request(
-        "request_candles",
-        {
-          symbol: job.symbol,
-          timeframe: job.rawTimeframe,
-          from: d.day.startUnix,
-          to,
-          ...tradingHoursFields(job.template),
-        },
-        candleFetchTimeoutMs(job.rawTimeframe),
-      );
+      // and self-skip (a refetch job skips them by date), so a 200-day daily
+      // job costs ~2 requests, not 200.
+      // The feed NT8 named for its answer; undefined when this day rode an earlier 1d batch.
+      let feed: string | undefined;
+      if (job.rawTimeframe !== "1d" || d.day.endUnix > job.dailyFetchedThrough) {
+        const to = job.rawTimeframe === "1d" ? this.dailyBatchEnd(job, d) : d.day.endUnix;
+        const resp = await this.deps.request(
+          "request_candles",
+          {
+            symbol: job.symbol,
+            timeframe: job.rawTimeframe,
+            from: d.day.startUnix,
+            to,
+            ...tradingHoursFields(job.template),
+          },
+          candleFetchTimeoutMs(job.rawTimeframe),
+        );
+        const named = (resp as { dataSource?: unknown } | undefined)?.dataSource;
+        feed = typeof named === "string" ? named.trim() : "";
+        if (job.rawTimeframe === "1d" && job.refetch && !isSimulatedFeed(feed)) {
+          job.dailyFetchedThrough = to;
+        }
+      }
 
       // Verify what actually landed — ingest runs in the candles_response
       // handler before this continuation resumes. Against current geometry,
       // since ingest stored the bars under the current calendar.
       const nowSec = Math.floor(this.nowMs() / 1000);
-      if (wantsDailyBar && !this.isCancelled(job)) await dailyBarFor(nowSec);
       const cls = classifySessionDay(this.deps.db, job.symbol, freshDay(), job.rawTimeframe, nowSec);
-      if (cls === "complete") {
+      if (isSimulatedFeed(feed)) {
+        // Ingest rejected the bars, so whatever the cache held before is all it holds now.
+        d.state = "failed";
+        d.error =
+          "NinjaTrader answered from its Simulated Data Feed — those bars are synthetic and were rejected, so nothing was fetched; connect a real data feed and run the job again";
+      } else if (cls === "complete") {
         d.state = "fetched";
       } else if (cls === "in_progress") {
         d.state = "fetched";
         d.inProgress = true;
       } else {
         d.state = "failed";
-        const { note } = validateSessionDay(
-          this.deps.db, job.symbol, freshDay(), job.rawTimeframe, nowSec,
-        );
-        const entry = loadCalendar(this.deps.db, job.template.name).get(d.day.label);
-        d.error =
-          entry?.kind === "modified" && !entry.closeTime && !entry.openTime
-            ? "response received but the day is a declared half-day with no close time, so its bars can't be judged — NinjaTrader's calendar sync gave none; recompile the McpBridge AddOn on this machine and reconnect, or enter the close time manually"
-            : servesMixedContracts(this.deps.db, job.symbol, job.rawTimeframe, freshDay())
-              ? "response received but the day still serves bars from two contracts — NinjaTrader sent no bars to assign its front contract; prefetch a timeframe not yet cached for that day to assign it"
-              : note !== undefined
-                ? `response received but the day does not verify — ${note}`
-                : `response received but the day is still ${cls} in the cache — bars were dropped, never sent, or this is an undeclared holiday early close (check the session calendar and server logs)`;
+        d.error = this.unverifiedReason(job, freshDay(), cls, feed, nowSec);
       }
       job.durationsMs.push(this.nowMs() - t0);
     } catch (err) {
@@ -440,6 +462,38 @@ export class PrefetchManager {
       d.error = withCandleTimeoutHint(err instanceof Error ? err.message : String(err));
     }
     this.finalizeIfDone(job);
+  }
+
+  /** Why a day still does not pass after NT8's response for it arrived. */
+  private unverifiedReason(
+    job: Job,
+    day: SessionDay,
+    cls: SessionDayClass,
+    feed: string | undefined,
+    nowSec: number,
+  ): string {
+    const { db } = this.deps;
+    const { note, facts } = validateSessionDay(db, job.symbol, day, job.rawTimeframe, nowSec);
+    const entry = loadCalendar(db, job.template.name).get(day.label);
+    if (
+      entry?.kind === "modified" && !entry.closeTime && !entry.openTime &&
+      (facts?.offGrid.length ?? 0) > 0
+    ) {
+      return "response received but the day is a declared half-day with no close time, so its bars off the template grid can't be judged — NinjaTrader's calendar sync gave none; recompile the McpBridge AddOn on this machine and reconnect, or enter the close time manually";
+    }
+    if (servesMixedContracts(db, job.symbol, job.rawTimeframe, day)) {
+      return "response received but the day still serves bars from two contracts — NinjaTrader sent no bars to assign its front contract; prefetch a timeframe not yet cached for that day to assign it";
+    }
+    if (note === NOT_ANSWERED_NOTE) {
+      if (feed === "") {
+        return "response received, but NinjaTrader named no connected data provider: it answered from its local files, which does not count as fetching the day — connect the data feed and run the job again";
+      }
+      if (nowSec < day.endUnix + CLOSE_SETTLE_SECS) {
+        return "response received, but less than five minutes after the day's close, too soon to count as its final answer — run the job again";
+      }
+      return "response received but it could not be recorded as NinjaTrader's answer for the day — run the job again";
+    }
+    return `response received but the day does not verify — ${note ?? `it is still ${cls} in the cache`}`;
   }
 
   // A method, so a check made after an await is not narrowed away.

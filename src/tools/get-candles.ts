@@ -19,7 +19,7 @@ import {
   validateSessionDay,
   type ValidationResult,
 } from "../core/cache/validator.js";
-import { ensureCached } from "../core/cache/fill.js";
+import { ensureCached, needsFetch } from "../core/cache/fill.js";
 import { isConnected as defaultIsConnected } from "../bridge/index.js";
 import {
   computeDerivedForSessionDay,
@@ -76,25 +76,32 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 interface ValidationIssue {
   sessionDay: string;
   status: "empty" | "incomplete";
-  missingCount: number;
   extraCount: number;
-  sampleMissing?: number[];
   sampleExtra?: number[];
   note?: string;
+  longestGap?: { seconds: number; after: number };
 }
 
 interface ValidationSummary {
   ok: number;
   mismatch: number;
   in_progress: number;
+  /** Set when the days were checked at another timeframe than the one served. */
+  checked_at?: Timeframe;
+  unverified?: number;
+  unverified_days?: string[];
+  longest_gap?: { session_day: string; seconds: number; after: number };
   issues?: ValidationIssue[];
   in_progress_days?: string[];
 }
 
-// Final-pass validation over the requested range at the REQUESTED TF.
-// Takes the (possibly calendar-refreshed) day list — after an observed
-// early close, validation must run against the adjusted geometry.
-// `settled`: verdicts already reached at this TF for days whose bars haven't changed since.
+const MAX_LISTED_UNVERIFIED = 20;
+
+// Final-pass validation over the requested range. Derived TFs are checked
+// at the 15m they are built from. Takes the (possibly calendar-refreshed)
+// day list — after an observed early close, validation must run against the
+// adjusted geometry. `settled`: verdicts already reached for days whose bars
+// haven't changed since.
 function validateRequestedRange(
   db: Database,
   symbol: string,
@@ -103,31 +110,47 @@ function validateRequestedRange(
   nowUnix: number,
   settled?: ReadonlyMap<string, ValidationResult>,
 ): ValidationSummary {
-  const summary: ValidationSummary = { ok: 0, mismatch: 0, in_progress: 0 };
+  const checkedAt = fetchTimeframeFor(timeframe);
+  const summary: ValidationSummary = {
+    ok: 0,
+    mismatch: 0,
+    in_progress: 0,
+    ...(checkedAt !== timeframe && { checked_at: checkedAt }),
+  };
   const issues: ValidationIssue[] = [];
   const inProgressDays: string[] = [];
+  const unverifiedDays: string[] = [];
 
   for (const day of days) {
-    const r = settled?.get(day.label) ?? validateSessionDay(db, symbol, day, timeframe, nowUnix);
+    const r = settled?.get(day.label) ?? validateSessionDay(db, symbol, day, checkedAt, nowUnix);
+    const f = r.facts;
+    if (f !== undefined && f.bars > 0 && f.gapSecs > (summary.longest_gap?.seconds ?? 0)) {
+      summary.longest_gap = { session_day: day.label, seconds: f.gapSecs, after: f.gapFrom };
+    }
     if (r.status === "skipped") {
       summary.in_progress++;
       inProgressDays.push(day.label);
     } else if (r.status === "ok") {
       summary.ok++;
+      if (r.unverified) unverifiedDays.push(day.label);
     } else {
       summary.mismatch++;
+      const extra = f?.offGrid ?? [];
       issues.push({
         sessionDay: r.sessionDay,
         status: mismatchIsEmpty(r) ? "empty" : "incomplete",
-        missingCount: r.missing.length,
-        extraCount: r.extra.length,
-        ...(r.missing.length > 0 && { sampleMissing: r.missing.slice(0, 6) }),
-        ...(r.extra.length > 0 && { sampleExtra: r.extra.slice(0, 6) }),
+        extraCount: extra.length,
+        ...(extra.length > 0 && { sampleExtra: extra.slice(0, 6) }),
         ...(r.note !== undefined && { note: r.note }),
+        ...(f !== undefined && f.bars > 0 && { longestGap: { seconds: f.gapSecs, after: f.gapFrom } }),
       });
     }
   }
 
+  if (unverifiedDays.length > 0) {
+    summary.unverified = unverifiedDays.length;
+    summary.unverified_days = unverifiedDays.slice(0, MAX_LISTED_UNVERIFIED);
+  }
   if (issues.length > 0) summary.issues = issues;
   if (inProgressDays.length > 0) summary.in_progress_days = inProgressDays;
   return summary;
@@ -207,7 +230,7 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
     );
 
     if (fillResult.refusedWindows !== undefined) {
-      const coldDays = fillResult.classifications.filter((c) => c.class !== "complete").length;
+      const coldDays = fillResult.classifications.filter((c) => needsFetch(c.class)).length;
       return errorResult(
         `Range [${start}, ${end}] has ${coldDays} session-day(s) not yet cached at ${rawTF} — ` +
           `${fillResult.refusedWindows} fetches, over the inline maximum of ${MAX_INLINE_COLD_DAYS}. Start a background job: ` +
@@ -230,26 +253,15 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
     const noFetchAttempted =
       fillResult.windowsFetched === 0 &&
       fillResult.windowsFailed === 0 &&
-      !fillResult.simFeedRejected &&
-      !fillResult.dailyRequested;
+      !fillResult.simFeedRejected;
     for (const c of noFetchAttempted ? fillResult.classifications : []) {
       if (c.class === "complete" && c.validation) settledAtRaw.set(c.day.label, c.validation);
     }
 
-    let validation = validateRequestedRange(
-      deps.db,
-      symbol,
-      requestedDays,
-      timeframe,
-      nowUnix,
-      isDerived ? undefined : settledAtRaw,
-    );
-
     // No fetch path fixes derived rows that diverge from their 15m backing —
     // fill/prefetch classify at the raw TF and skip the day. Derived rows are
-    // a pure function of the cached 15m, so re-derive locally and re-validate.
-    // One attempt per call; days whose defects survive it stay loud.
-    if (isDerived && validation.issues) {
+    // a pure function of the cached 15m, so re-derive locally.
+    if (isDerived) {
       const count15mStmt = deps.db.prepare(
         `SELECT COUNT(*) AS c FROM candles
           WHERE symbol = ? AND timeframe = '15m' AND timestamp > ? AND timestamp <= ?`,
@@ -257,7 +269,6 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
       const healable = requestedDays.filter(
         (day) =>
           day.endUnix <= nowUnix &&
-          validation.issues!.some((i) => i.sessionDay === day.label) &&
           (count15mStmt.get(symbol, day.startUnix, day.endUnix) as { c: number }).c > 0,
       );
       if (healable.length > 0) {
@@ -270,8 +281,7 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
         const healed: string[] = [];
         for (const day of healable) {
           const computed = computeDerivedForSessionDay(deps.db, symbol, day, config, cal, nowUnix);
-          // Recompute would emit exactly the cached stamps: healing is a
-          // no-op, so skip the write churn. The day stays loud via issues.
+          // Recompute would emit exactly the cached stamps: skip the write churn.
           let differs = false;
           for (const [tf, aggCandles] of computed) {
             const cached = (
@@ -297,10 +307,18 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
           console.error(
             `[get_candles] re-derived ${healed.length} day(s) whose derived rows diverged from their 15m backing for ${symbol}: ${healed.join(",")}`,
           );
-          validation = validateRequestedRange(deps.db, symbol, requestedDays, timeframe, nowUnix);
         }
       }
     }
+
+    const validation = validateRequestedRange(
+      deps.db,
+      symbol,
+      requestedDays,
+      timeframe,
+      nowUnix,
+      settledAtRaw,
+    );
 
     const stmt = deps.db.prepare(QUERY_SQL);
     const rowsRaw = stmt.all(symbol, timeframe, startTs, endTs, limit) as Candle[];
@@ -376,62 +394,21 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
       }
     }
 
-    // A derived bar that has closed inside an in-progress day is still partial
-    // when a 15m constituent is missing (NT8-side gap), so its OHLC covers
-    // only part of the bucket, or when its stamp is off the expected grid.
-    // Closed days are covered by validation instead.
+    // A derived bar inside an in-progress day whose stamp is off the expected
+    // grid is a partial-bucket leftover. Closed days are covered by validation.
     if (isDerived) {
-      const cached15mStmt = deps.db.prepare(
-        `SELECT timestamp FROM candles
-          WHERE symbol = ? AND timeframe = '15m' AND timestamp > ? AND timestamp <= ?`,
-      );
       for (const day of requestedDays) {
         if (day.endUnix <= nowUnix) continue;
-        const expected = expectedCloseStamps(day, timeframe);
-        const expectedSet = new Set(expected);
-        const expected15m = expectedCloseStamps(day, "15m");
-        const cached15m = new Set(
-          (cached15mStmt.all(symbol, day.startUnix, day.endUnix) as Array<{
-            timestamp: number;
-          }>).map((r) => r.timestamp),
-        );
+        const expectedSet = new Set(expectedCloseStamps(day, timeframe));
         for (const row of rows) {
           if (row.partial) continue;
           if (row.timestamp <= day.startUnix || row.timestamp > day.endUnix) continue;
           if (!expectedSet.has(row.timestamp)) {
             row.partial = true;
             partialBars++;
-            continue;
-          }
-          const idx = expected.indexOf(row.timestamp);
-          const bucketStart = idx > 0 ? expected[idx - 1] : day.startUnix;
-          const holed = expected15m.some(
-            (t) => t > bucketStart && t <= row.timestamp && !cached15m.has(t),
-          );
-          if (holed) {
-            row.partial = true;
-            partialBars++;
           }
         }
       }
-    }
-
-    // A day can have fully canonical derived stamps over a holed 15m stream:
-    // a bucket missing some 15m bars still closes on its grid — so surface
-    // the backing state. Only for days not already flagged at the requested TF,
-    // which are loud once via validation.issues.
-    let raw15m: ValidationSummary | undefined;
-    if (isDerived) {
-      const flagged = new Set((validation.issues ?? []).map((i) => i.sessionDay));
-      const summary = validateRequestedRange(
-        deps.db,
-        symbol,
-        requestedDays.filter((d) => !flagged.has(d.label)),
-        "15m",
-        nowUnix,
-        settledAtRaw,
-      );
-      if (summary.mismatch > 0) raw15m = summary;
     }
 
     // Compose the warning string. Preserve the legacy
@@ -470,9 +447,14 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
     } else if (truncated) {
       warning = `Response truncated: the range holds ${totalInRange} rows at ${timeframe} but only ${rows.length} were returned (limit ${limit}). Actual rows exceed expected geometry — likely orphan partial bars; see \`validation.issues\`.`;
     } else if (validation.mismatch > 0) {
-      warning = `Cache validation flagged ${validation.mismatch} session-day(s) at ${timeframe}. See \`validation.issues\` for details. If this is a holiday early close, connect NT8 to sync the session calendar, or add a manual session_calendar row.`;
-    } else if (raw15m) {
-      warning = `Underlying 15m data is incomplete for ${raw15m.mismatch} session-day(s) backing this ${timeframe} request — derived bars over those days may aggregate only part of their bucket. See \`validation.raw_15m\`.`;
+      warning =
+        `Cache validation flagged ${validation.mismatch} session-day(s) at ${validation.checked_at ?? timeframe}; each \`validation.issues\` note says why. ` +
+        `A day NinjaTrader already answered for after its close is not re-fetched automatically: prefetch_candles with refetch: true asks again. ` +
+        `Off-grid bars on a holiday early close mean the session calendar is stale: connect NT8 to sync it, or add a manual session_calendar row.`;
+    } else if (validation.unverified) {
+      warning =
+        `${validation.unverified} session-day(s) were fetched after their close but have no daily bar from NinjaTrader to check them against, ` +
+        "so a hole in them would not show. See `validation.unverified_days`.";
     } else if (interSessionExcluded > 0) {
       warning = `${interSessionExcluded} cached row(s) stamped between session-day windows were excluded from this response — legacy residue (pre-fix seed or session-geometry changes), invisible to validation.`;
     } else if (freshMoves.length > 0) {
@@ -484,16 +466,11 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
     // `partial: true` instead — see partial_bars).
     const dataComplete =
       validation.mismatch === 0 &&
-      raw15m === undefined &&
       fillResult.windowsFailed === 0 &&
       !fillResult.bridgeDisconnected &&
       !fillResult.simFeedRejected &&
       !truncated &&
       served.mixedDays.length === 0;
-
-    const validationOut: ValidationSummary & { raw_15m?: ValidationSummary } = raw15m
-      ? { ...validation, raw_15m: raw15m }
-      : validation;
 
     return jsonResult({
       symbol,
@@ -513,7 +490,7 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
       ...(warning && { warning }),
       contracts: served.contracts,
       ...(contractNotes.length > 0 && { contract_notes: contractNotes }),
-      validation: validationOut,
+      validation,
       candles: rows,
     });
   };
@@ -531,7 +508,7 @@ export function registerGetCandles(server: McpServer): void {
 
   server.tool(
     "get_candles",
-    "Fetch OHLCV candlestick data for a futures symbol. Returns bars from a local SQLite cache; on any gap in the requested [start, end] range, the missing session-day(s) are auto-fetched from NinjaTrader at the raw timeframe (1s/5s/15s/1m/5m/1d direct, all other TFs from 15m), ingested with day-aligned overwrites, then served. In-progress (today's) session-days are always refetched; on derived TFs (30m-8h) the still-forming bar of an in-progress session carries `partial: true`, as does any in-progress-session bar whose 15m backing has a gap (`partial_bars` counts them) — do NOT use partial bars for pattern detection. Note: on a declared holiday whose early-close time isn't known yet, the real final bar may stay flagged partial until the template close passes. Fails closed when the range's session geometry holds more bars than `limit` — it never silently truncates; pass a larger `limit` explicitly for big pulls. For a bounded/specific date range (backtest windows, batch pulls, exact dates), resolve and confirm the dates via resolve_session_days BEFORE fetching (its barCountEstimate sizes `limit`); for exploratory reads, prefer over-fetching (pad the range) over precision. Cold multi-day fills are capped: a call needing more than 10 uncached session-days is refused — start a background prefetch_candles job for those, then read from here once cached. `contracts` names the contract(s) the bars came from; `contract_notes`, when present, lists contract disputes on those days (a front assignment that moved at a roll, bars arriving under another contract, a day still serving two contracts) — read it before trusting price levels across a roll.",
+    "Fetch OHLCV candlestick data for a futures symbol. Returns bars from a local SQLite cache; on any gap in the requested [start, end] range, the missing session-day(s) are auto-fetched from NinjaTrader at the raw timeframe (1s/5s/15s/1m/5m/1d direct, all other TFs from 15m), ingested with day-aligned overwrites, then served. In-progress (today's) session-days are always refetched; on derived TFs (30m-8h) the still-forming bar of an in-progress session carries `partial: true` (`partial_bars` counts them) — do NOT use partial bars for pattern detection. Closed days are checked against their 1d bar (derived TFs at 15m): `validation.unverified_days` have none fetched after the close, `validation.longest_gap` is the longest stretch without a bar, and an issue day NinjaTrader already answered for is not refetched — prefetch_candles refetch:true asks again. Note: on a declared holiday whose early-close time isn't known yet, the real final bar may stay flagged partial until the template close passes. Fails closed when the range's session geometry holds more bars than `limit` — it never silently truncates; pass a larger `limit` explicitly for big pulls. For a bounded/specific date range (backtest windows, batch pulls, exact dates), resolve and confirm the dates via resolve_session_days BEFORE fetching (its barCountEstimate sizes `limit`); for exploratory reads, prefer over-fetching (pad the range) over precision. Cold multi-day fills are capped: a call needing more than 10 uncached session-days is refused — start a background prefetch_candles job for those, then read from here once cached. `contracts` names the contract(s) the bars came from; `contract_notes`, when present, lists contract disputes on those days (a front assignment that moved at a roll, bars arriving under another contract, a day still serving two contracts) — read it before trusting price levels across a roll.",
     {
       symbol: z.string().describe(`Futures symbol (${SUPPORTED_SYMBOLS.join(", ")})`),
       timeframe: z

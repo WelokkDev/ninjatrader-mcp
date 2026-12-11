@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { initializeSchema } from "../../db/schema.js";
 import { createGetCandlesHandler } from "../get-candles.js";
 import { createCandlesResponseHandler, ingestCandles } from "../../bridge/ingest.js";
+import { CLOSE_SETTLE_SECS, recordAnsweredDays } from "../../core/cache/day-records.js";
 
 const unix = (y: number, mo1: number, d: number, h: number): number =>
   Math.floor(Date.UTC(y, mo1 - 1, d, h, 0, 0) / 1000);
@@ -10,8 +11,9 @@ const unix = (y: number, mo1: number, d: number, h: number): number =>
 // NQ session-day 2026-05-01 (Fri): Apr 30 18:00 EDT → May 1 17:00 EDT.
 const DAY_START = unix(2026, 4, 30, 22);
 
-// A full 23h session-day of 5m bars: 276 close-stamps at start + i*300.
-function seedSessionDay(db: Database.Database, symbol: string, startUnix: number): void {
+// A full 23h session-day of 5m bars, as a fetch after its close leaves it:
+// 276 close-stamps at start + i*300, and NT8's answer on record.
+function seedAnsweredDay(db: Database.Database, symbol: string, startUnix: number): void {
   const stmt = db.prepare(
     `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
      VALUES (?, '5m', ?, 1, 2, 0.5, 1.5, 10)`,
@@ -19,6 +21,19 @@ function seedSessionDay(db: Database.Database, symbol: string, startUnix: number
   for (let i = 1; i <= 276; i++) {
     stmt.run(symbol, startUnix + i * 300);
   }
+  recordAnsweredDays(db, {
+    symbol, timeframe: "5m", from: startUnix, to: startUnix + 82_800,
+    answeredAt: startUnix + 82_800 + CLOSE_SETTLE_SECS,
+  });
+}
+
+// The 1d bar of a full day of those 5m bars.
+const FULL_5M_DAY_1D = { volume: 2760, high: 2, low: 0.5 };
+
+/** The same day with the 1d bar that verifies it. */
+function seedSessionDay(db: Database.Database, symbol: string, startUnix: number): void {
+  seedAnsweredDay(db, symbol, startUnix);
+  recordDaily(db, FULL_5M_DAY_1D, { startUnix });
 }
 
 function harness(opts: { connected?: boolean } = {}) {
@@ -33,6 +48,26 @@ function harness(opts: { connected?: boolean } = {}) {
       payload.timeframe === "1d" ? Promise.resolve({}) : request(type, payload, timeoutMs),
   });
   return { db, handler, request };
+}
+
+/**
+ * The response handler as the bridge calls it for an answer from a real feed:
+ * with the request it answers, session-day 2026-05-01 whole unless given.
+ */
+function responder(db: Database.Database) {
+  const handle = createCandlesResponseHandler(db);
+  return (
+    msg: Parameters<typeof handle>[0],
+    asked: Record<string, unknown> = { from: DAY_START, to: DAY_START + 82_800 },
+  ) => handle({ dataSource: "Rithmic", ...msg }, { type: "request_candles", payload: asked });
+}
+
+/** NT8's answer for one whole 5m session-day, on record as the response handler leaves it. */
+function answered5m(db: Database.Database, startUnix = DAY_START, seconds = 82_800): void {
+  recordAnsweredDays(db, {
+    symbol: "NQ", timeframe: "5m", from: startUnix, to: startUnix + seconds,
+    answeredAt: startUnix + seconds + CLOSE_SETTLE_SECS,
+  });
 }
 
 async function call(
@@ -162,6 +197,19 @@ describe("get_candles inline cold-work guard", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it("counts only the days it would fetch, not ones NinjaTrader already answered short", async () => {
+    const { db, handler, request } = harness({ connected: true });
+    for (const [mo, d] of WEEK3_LABELS.slice(0, 2)) {
+      const startUnix = unix(2026, mo, d - 1, 22);
+      seedAnsweredDay(db, "NQ", startUnix);
+      recordDaily(db, { ...FULL_5M_DAY_1D, volume: 5000 }, { startUnix });
+    }
+    const text = await call(handler, WEEK3);
+    expect(text).toMatch(/13 session-day\(s\) not yet cached/);
+    expect(text).toMatch(/13 fetches/);
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("fetches inline at or under the threshold", async () => {
     const { handler, request } = harness({ connected: true });
     request.mockResolvedValue(undefined);
@@ -205,12 +253,14 @@ describe("get_candles verdicts from before the fill", () => {
     ingestCandles("NQ", "5m", bars(DAY_START), db, {
       mode: "day-refill", nowUnix: AFTER, contractForDay: () => "NQ 06-26",
     });
+    answered5m(db);
     // Monday's fetch also brings Friday's daily bar under the next contract, as
     // a daily span over both days does, so Friday's 5m bars stop being served.
     request.mockImplementation(async () => {
       ingestCandles("NQ", "5m", bars(MON_START), db, {
         mode: "day-refill", nowUnix: AFTER, contractForDay: () => "NQ 06-26",
       });
+      answered5m(db, MON_START);
       ingestCandles("NQ", "1d", [{ ...bars(DAY_START)[0], timestamp: DAY_START + 82_800 }], db, {
         mode: "day-refill", nowUnix: AFTER, contractForDay: () => "NQ 09-26",
       });
@@ -257,6 +307,8 @@ describe("get_candles calendar + trust addenda", () => {
        VALUES ('NQ', '5m', ?, 1, 2, 0.5, 1.5, 10)`,
     );
     for (let i = 1; i <= 228; i++) stmt.run(start + i * 300);
+    answered5m(db, start, 68_400);
+    recordDaily(db, { ...FULL_5M_DAY_1D, volume: 2280 }, { startUnix: start, seconds: 68_400 });
 
     const out = JSON.parse(await call(handler, { start: "2026-02-16", end: "2026-02-16" }));
     expect(out.count).toBe(228);
@@ -276,7 +328,7 @@ describe("get_candles calendar + trust addenda", () => {
     ).run(DAY_START + 450);
     // Wire the bridge like production: the fetch produces a candles_response
     // that the global ingest handler persists (day-refill).
-    const respond = createCandlesResponseHandler(db);
+    const respond = responder(db);
     request.mockImplementation(async () => {
       const candles = [];
       for (let i = 1; i <= 276; i++) {
@@ -327,7 +379,7 @@ describe("get_candles calendar + trust addenda", () => {
     // Clean closed day, then a mis-stamped junk 15m bar arrives via live
     // append (append mode never screens): the day's derived rows are
     // recomputed over the junk — canonical stamps, corrupted OHLCV.
-    const respond = createCandlesResponseHandler(db);
+    const respond = responder(db);
     respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: bars15m(1, 92) });
     ingestCandles(
       "NQ", "15m",
@@ -338,8 +390,8 @@ describe("get_candles calendar + trust addenda", () => {
     // NT8 has nothing more for the day: the refetch returns zero bars, so
     // only the requester-side reconcile removes the junk 15m row — and it
     // must also re-derive, or the contaminated 1h open is served as trusted.
-    request.mockImplementation(async () => {
-      respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: [] });
+    request.mockImplementation(async (_type: string, asked: Record<string, unknown>) => {
+      respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: [] }, asked);
       return {};
     });
 
@@ -359,9 +411,9 @@ describe("get_candles calendar + trust addenda", () => {
       db,
       { mode: "append" },
     );
-    const respond = createCandlesResponseHandler(db);
-    request.mockImplementation(async () => {
-      respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: [] });
+    const respond = responder(db);
+    request.mockImplementation(async (_type: string, asked: Record<string, unknown>) => {
+      respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: [] }, asked);
       return {};
     });
 
@@ -428,9 +480,9 @@ describe("get_candles calendar + trust addenda", () => {
       `INSERT INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
        VALUES ('NQ', '5m', ?, 1, 2, 0.5, 1.5, 10)`,
     ).run(DAY_START + 450);
-    const respond = createCandlesResponseHandler(db);
-    request.mockImplementation(async () => {
-      respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "5m", candles: [] });
+    const respond = responder(db);
+    request.mockImplementation(async (_type: string, asked: Record<string, unknown>) => {
+      respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "5m", candles: [] }, asked);
       return {};
     });
 
@@ -456,14 +508,34 @@ function bars15m(fromIdx: number, toIdx: number, startUnix = DAY_START) {
   return out;
 }
 
+/** A 1d bar NT8 answered for after the close: session-day 2026-05-01 unless another is given. */
+function recordDaily(
+  db: Database.Database,
+  bar: { volume: number; high: number; low: number },
+  day: { startUnix?: number; seconds?: number; contract?: string } = {},
+): void {
+  const start = day.startUnix ?? DAY_START;
+  const end = start + (day.seconds ?? 82_800);
+  db.prepare(
+    `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume, contract)
+     VALUES ('NQ', '1d', ?, 1, ?, ?, 1, ?, ?)`,
+  ).run(end, bar.high, bar.low, bar.volume, day.contract ?? null);
+  recordAnsweredDays(db, {
+    symbol: "NQ", timeframe: "1d", from: start, to: end, answeredAt: end + CLOSE_SETTLE_SECS,
+  });
+}
+
+// The 1d bar of a full day of bars15m(1, 92).
+const FULL_DAY_1D = { volume: 920, high: 193, low: 100 };
+
 function wireBridge15m(
   db: Database.Database,
   request: ReturnType<typeof vi.fn>,
   candles: Array<{ timestamp: number; open: number; high: number; low: number; close: number; volume: number }>,
 ) {
-  const respond = createCandlesResponseHandler(db);
-  request.mockImplementation(async () => {
-    respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles });
+  const respond = responder(db);
+  request.mockImplementation(async (_type: string, asked: Record<string, unknown>) => {
+    respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles }, asked);
     return {};
   });
 }
@@ -526,7 +598,7 @@ describe("get_candles derived-TF read path", () => {
   it("heals stale derived orphans on a raw-complete closed day without the bridge", async () => {
     const { db, handler } = harness(); // disconnected — heal must be bridge-free
     // Raw-complete day with converged derived rows…
-    const respond = createCandlesResponseHandler(db);
+    const respond = responder(db);
     respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: bars15m(1, 92) });
     // …plus a stale mid-session orphan.
     db.prepare(
@@ -545,11 +617,12 @@ describe("get_candles derived-TF read path", () => {
     const { db, handler } = harness(); // disconnected — nothing can backfill the gap
     // Closed day whose first 1h bucket has no 15m bars at all, so the 1h
     // series is missing a bar that no recompute can produce.
-    const respond = createCandlesResponseHandler(db);
+    const respond = responder(db);
     respond({
       v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m",
       candles: bars15m(5, 92),
     });
+    recordDaily(db, FULL_DAY_1D);
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const out1 = JSON.parse(await call(handler, { timeframe: "1h" }));
     const out2 = JSON.parse(await call(handler, { timeframe: "1h" }));
@@ -562,25 +635,45 @@ describe("get_candles derived-TF read path", () => {
     expect(out2.validation.mismatch).toBe(1);
   });
 
-  it("reports a bucket missing its last 15m bar on the 15m backing, not as an off-grid 1h bar", async () => {
+  it("judges a derived read at the 15m it is built from", async () => {
     const { db, handler } = harness(); // disconnected — nothing can backfill the gap
     // Bar 4 closes the first 1h bucket. Without it the bucket still ends on
-    // its grid, so the 1h series is canonical and the hole shows at 15m.
-    const respond = createCandlesResponseHandler(db);
+    // its grid, so the 1h series is canonical; the hole shows against the 1d bar.
+    const respond = responder(db);
     respond({
       v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m",
       candles: [...bars15m(1, 3), ...bars15m(5, 92)],
     });
+    recordDaily(db, FULL_DAY_1D);
     const out = JSON.parse(await call(handler, { timeframe: "1h" }));
     expect(out.candles[0].timestamp).toBe(DAY_START + 3600);
-    expect(out.validation.mismatch).toBe(0);
-    expect(out.validation.raw_15m.mismatch).toBe(1);
+    expect(out.validation).toMatchObject({ mismatch: 1, checked_at: "15m" });
+    expect(out.validation.issues[0]).toMatchObject({
+      status: "incomplete",
+      note: "volume 910 is 1.09% short of the 1d bar's 920",
+      longestGap: { seconds: 900, after: DAY_START + 3 * 900 },
+    });
     expect(out.data_complete).toBe(false);
+  });
+
+  it("passes empty 15m buckets that its 1d bar accounts for", async () => {
+    const { db, handler } = harness();
+    const respond = responder(db);
+    respond({
+      v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m",
+      candles: [...bars15m(1, 3), ...bars15m(5, 92)],
+    });
+    recordDaily(db, { ...FULL_DAY_1D, volume: 910 });
+    const out = JSON.parse(await call(handler, { timeframe: "1h" }));
+    expect(out.validation).toMatchObject({ ok: 1, mismatch: 0 });
+    expect(out.validation.unverified).toBeUndefined();
+    expect(out.validation.longest_gap).toEqual({ session_day: "2026-05-01", seconds: 900, after: DAY_START + 3 * 900 });
+    expect(out.data_complete).toBe(true);
   });
 
   it("re-derives a closed day whose derived rows are missing over complete 15m backing", async () => {
     const { db, handler } = harness(); // disconnected — the heal must be bridge-free
-    const respond = createCandlesResponseHandler(db);
+    const respond = responder(db);
     respond({ v: 1, id: "x", type: "candles_response", symbol: "NQ", timeframe: "15m", candles: bars15m(1, 92) });
     // An external writer stripped the 1h rows; the 15m backing is complete,
     // so fill and prefetch both classify the day complete and skip it —
@@ -593,47 +686,60 @@ describe("get_candles derived-TF read path", () => {
     expect(out.data_complete).toBe(true);
   });
 
-  it("flags a canonical derived bar over a holed 15m bucket in the in-progress session", async () => {
+  it("takes an empty 15m bucket in the in-progress session as one with no trades", async () => {
     vi.useFakeTimers();
     // 20:35 ET inside session-day 2026-05-01 — 15m data exists through 20:30.
     vi.setSystemTime(new Date((DAY_START + 10 * 900 + 300) * 1000));
     const { db, handler, request } = harness({ connected: true });
-    // 15m bar 3 (interior to the first 1h bucket) is missing; the boundary
-    // bar 4 survives, so the 19:00 1h bar keeps a canonical stamp while
-    // aggregating only 3 of its 4 constituents.
+    // NT8's fresh answer for today has no 15m bar 3; the 19:00 1h bar is built from the other three.
     wireBridge15m(db, request, [...bars15m(1, 2), ...bars15m(4, 10)]);
 
     const out = JSON.parse(await call(handler, { timeframe: "1h" }));
     expect(out.count).toBe(3);
-    expect(out.candles[0].partial).toBe(true); // canonical stamp, holed backing
-    expect(out.candles[1].partial).toBeUndefined(); // complete 20:00 bucket
+    expect(out.candles[0].partial).toBeUndefined();
     expect(out.candles[2].partial).toBe(true); // the forming bar
-    expect(out.partial_bars).toBe(2);
-    // In-progress day: the flag carries the distrust, not the trust bit.
+    expect(out.partial_bars).toBe(1);
     expect(out.data_complete).toBe(true);
   });
 
-  it("does not duplicate empty-day issues into raw_15m on a cold disconnected derived read", async () => {
+  it("reports a cold disconnected derived read's day once, as empty at 15m", async () => {
     const { handler } = harness(); // disconnected, cache empty
     const out = JSON.parse(await call(handler, { timeframe: "4h" }));
-    expect(out.validation.mismatch).toBe(1); // the day is already loud at 4h
+    expect(out.validation).toMatchObject({ mismatch: 1, checked_at: "15m" });
+    expect(out.validation.issues).toEqual([
+      {
+        sessionDay: "2026-05-01",
+        status: "empty",
+        extraCount: 0,
+        note: "not fetched from NinjaTrader since the day closed",
+      },
+    ]);
     expect(out.warning).toMatch(/not connected/i);
-    expect(out.validation.raw_15m).toBeUndefined();
   });
 
-  it("surfaces incomplete 15m backing on a derived read even when derived stamps are canonical", async () => {
+  it("flags a holed 15m backing on a derived read even when derived stamps are canonical", async () => {
     const { db, handler, request } = harness({ connected: true });
     // Interior 15m gap (bars 2..8 missing) but every 4h bucket keeps its last
     // bar → all 4h stamps canonical, yet the first bar is built from a
     // fraction of its bucket.
     wireBridge15m(db, request, [...bars15m(1, 1), ...bars15m(9, 92)]);
+    recordDaily(db, FULL_DAY_1D);
 
     const out = JSON.parse(await call(handler, { timeframe: "4h" }));
     expect(out.count).toBe(6);
-    expect(out.validation).toMatchObject({ ok: 1, mismatch: 0 }); // 4h stamps canonical
-    expect(out.validation.raw_15m.mismatch).toBe(1); // …but the backing is holed
-    expect(out.warning).toMatch(/15m/);
+    expect(out.validation).toMatchObject({ ok: 0, mismatch: 1, checked_at: "15m" });
+    expect(out.warning).toMatch(/flagged 1 session-day\(s\) at 15m/);
     expect(out.data_complete).toBe(false);
+  });
+
+  it("lists days with no 1d bar to check against as unverified, still complete, and warns", async () => {
+    const { db, handler } = harness();
+    seedAnsweredDay(db, "NQ", DAY_START);
+    const out = JSON.parse(await call(handler, {}));
+    expect(out.validation).toMatchObject({ ok: 1, mismatch: 0, unverified: 1, unverified_days: ["2026-05-01"] });
+    expect(out.validation.longest_gap).toBeUndefined();
+    expect(out.data_complete).toBe(true);
+    expect(out.warning).toMatch(/1 session-day\(s\) were fetched after their close but have no daily bar/);
   });
 });
 
@@ -675,6 +781,7 @@ describe("get_candles contract reporting", () => {
         contractForDay: () => "NQ 06-26",
       }),
     );
+    answered5m(db);
     const out = JSON.parse(await call(handler, {}));
     expect(out.contracts).toEqual(["NQ 06-26"]);
     expect(out.contract_notes).toBeUndefined();
@@ -719,6 +826,8 @@ describe("get_candles contract reporting", () => {
         nowUnix: AFTER,
         contractForDay: () => "NQ 09-26",
       });
+      answered5m(db);
+      recordDaily(db, FULL_5M_DAY_1D, { contract: "NQ 09-26" });
       return {};
     });
 
@@ -762,6 +871,8 @@ describe("get_candles contract reporting", () => {
         contractForDay: () => "NQ 09-26",
       });
     });
+    answered5m(db);
+    recordDaily(db, FULL_5M_DAY_1D, { contract: "NQ 09-26" });
     const out = JSON.parse(await call(handler, {}));
     expect(out.count).toBe(276);
     expect(out.contracts).toEqual(["NQ 09-26"]);
@@ -787,6 +898,8 @@ describe("get_candles contract reporting", () => {
         contractForDay: () => "NQ 09-26",
       });
     });
+    answered5m(db);
+    recordDaily(db, FULL_5M_DAY_1D, { contract: "NQ 09-26" });
     const out = JSON.parse(await call(handler, {}));
     expect(out.data_complete).toBe(true);
     expect(out.warning).toMatch(/front contract moved on 1 session-day\(s\).*last 24 hours/);

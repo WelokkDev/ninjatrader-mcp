@@ -7,6 +7,7 @@ import {
   CLOSE_SETTLE_SECS,
   measureSessionDay,
   recordAnsweredDays,
+  recordsBeganAt,
 } from "../day-records.js";
 import type { SessionDay } from "../../sessions/types.js";
 import type { Timeframe } from "../../types.js";
@@ -29,13 +30,16 @@ function seed(
   db: Database.Database,
   timeframe: Timeframe,
   stamps: readonly number[],
-  bar: { high?: number; low?: number; volume?: number } = {},
+  bar: { high?: number; low?: number; volume?: number; basis?: string | null } = {},
 ): void {
   const stmt = db.prepare(
-    `INSERT OR REPLACE INTO candles (symbol, timeframe, timestamp, open, high, low, close, volume)
-     VALUES ('NQ', ?, ?, 1, ?, ?, 1, ?)`,
+    `INSERT OR REPLACE INTO candles
+       (symbol, timeframe, timestamp, open, high, low, close, volume, price_basis)
+     VALUES ('NQ', ?, ?, 1, ?, ?, 1, ?, ?)`,
   );
-  for (const t of stamps) stmt.run(timeframe, t, bar.high ?? 2, bar.low ?? 0.5, bar.volume ?? 10);
+  for (const t of stamps) {
+    stmt.run(timeframe, t, bar.high ?? 2, bar.low ?? 0.5, bar.volume ?? 10, bar.basis ?? null);
+  }
 }
 
 const fiveMinuteStamps = (day: SessionDay): number[] =>
@@ -59,6 +63,8 @@ describe("measureSessionDay", () => {
       lastTs: D1.endUnix,
       gapSecs: 0,
       gapFrom: D1.startUnix,
+      offGrid: [],
+      priceBasis: null,
     });
   });
 
@@ -99,6 +105,8 @@ describe("measureSessionDay", () => {
       lastTs: null,
       gapSecs: D1.endUnix - D1.startUnix,
       gapFrom: D1.startUnix,
+      offGrid: [],
+      priceBasis: null,
     });
   });
 
@@ -107,6 +115,25 @@ describe("measureSessionDay", () => {
     seed(db, "5m", [D1.startUnix + 300], { high: 5, low: 3, volume: 7 });
     seed(db, "5m", [D1.startUnix + 600], { high: 9, low: 4, volume: 8 });
     expect(measureSessionDay(db, "NQ", "5m", D1)).toMatchObject({ high: 9, low: 3, volume: 15 });
+  });
+
+  it("lists stamps off the session grid", () => {
+    const db = memDb();
+    seed(db, "5m", [D1.startUnix + 300, D1.startUnix + 450, D1.endUnix]);
+    expect(measureSessionDay(db, "NQ", "5m", D1).offGrid).toEqual([D1.startUnix + 450]);
+    seed(db, "1d", [D1.endUnix - 3600, D1.endUnix]);
+    expect(measureSessionDay(db, "NQ", "1d", D1).offGrid).toEqual([D1.endUnix - 3600]);
+  });
+
+  it("names the price basis only when every bar carries the same one", () => {
+    const stamps = fiveMinuteStamps(D1);
+    const db = memDb();
+    seed(db, "5m", stamps, { basis: "as_traded" });
+    expect(measureSessionDay(db, "NQ", "5m", D1).priceBasis).toBe("as_traded");
+    seed(db, "5m", stamps.slice(100, 110), { basis: "back_adjusted" });
+    expect(measureSessionDay(db, "NQ", "5m", D1).priceBasis).toBeNull();
+    seed(db, "5m", stamps.slice(0, 1), { basis: null });
+    expect(measureSessionDay(db, "NQ", "5m", D1).priceBasis).toBeNull();
   });
 
   it("measures a daily bar as a full day", () => {
@@ -183,6 +210,39 @@ describe("recordAnsweredDays", () => {
   });
 });
 
+describe("recordsBeganAt", () => {
+  const forget = (db: Database.Database) =>
+    db.prepare(`DELETE FROM schema_migrations WHERE name = 'day_records_started'`).run();
+
+  it("is when a new cache was created", () => {
+    const before = Math.floor(Date.now() / 1000);
+    const at = recordsBeganAt(memDb());
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Math.floor(Date.now() / 1000));
+  });
+
+  it("is the first answer of a cache that already holds some, and is then kept", () => {
+    const db = memDb();
+    recordAnsweredDays(db, {
+      symbol: "NQ", timeframe: "5m", from: D1.startUnix, to: D1.endUnix, answeredAt: AFTER,
+    });
+    recordAnsweredDays(db, {
+      symbol: "NQ", timeframe: "5m", from: D2.startUnix, to: D2.endUnix, answeredAt: AFTER + 500,
+    });
+    forget(db);
+    initializeSchema(db);
+    expect(recordsBeganAt(db)).toBe(AFTER);
+    initializeSchema(db);
+    expect(recordsBeganAt(db)).toBe(AFTER);
+  });
+
+  it("is 0 without the marker, so no day counts as cached before answers were recorded", () => {
+    const db = memDb();
+    forget(db);
+    expect(recordsBeganAt(db)).toBe(0);
+  });
+});
+
 describe("answeredWhole", () => {
   it("is false until an answer is recorded, then true", () => {
     const db = memDb();
@@ -203,6 +263,17 @@ describe("answeredWhole", () => {
     expect(answeredWhole(db, "NQ", "5m", { ...D1, endUnix: D1.endUnix - 3600 })).toBe(true);
     expect(answeredWhole(db, "NQ", "5m", { ...D1, endUnix: D1.endUnix + 3600 })).toBe(false);
     expect(answeredWhole(db, "NQ", "5m", { ...D1, startUnix: D1.startUnix - 3600 })).toBe(false);
+  });
+
+  it("stops counting a 1d answer once a close time moves the bar outside the day", () => {
+    const db = memDb();
+    seed(db, "1d", [D1.endUnix]);
+    recordAnsweredDays(db, {
+      symbol: "NQ", timeframe: "1d", from: D1.startUnix, to: D1.endUnix, answeredAt: AFTER,
+    });
+    const halfDay = { ...D1, endUnix: D1.endUnix - 4 * 3600 };
+    expect(measureSessionDay(db, "NQ", "1d", halfDay).bars).toBe(0);
+    expect(answeredWhole(db, "NQ", "1d", halfDay)).toBe(false);
   });
 
   it("is false once the day's front contract has moved", () => {

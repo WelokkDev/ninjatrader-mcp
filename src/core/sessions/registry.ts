@@ -30,9 +30,9 @@ export const REGISTRY: Record<string, InstrumentConfig> = {
   MGC: { session: COMEX_METALS_ETH,         alignment: "session_aligned_with_stubs", timestampConvention: "close-stamped" },
   SIL: { session: COMEX_METALS_ETH,         alignment: "session_aligned_with_stubs", timestampConvention: "close-stamped" },
 
-  // CME FX. Thin: quiet hours leave empty 5m buckets.
-  M6A: { session: CME_FX_FUTURES_ETH,       alignment: "session_aligned_with_stubs", timestampConvention: "close-stamped", density: "thin" },
-  M6E: { session: CME_FX_FUTURES_ETH,       alignment: "session_aligned_with_stubs", timestampConvention: "close-stamped", density: "thin" },
+  // CME FX
+  M6A: { session: CME_FX_FUTURES_ETH,       alignment: "session_aligned_with_stubs", timestampConvention: "close-stamped" },
+  M6E: { session: CME_FX_FUTURES_ETH,       alignment: "session_aligned_with_stubs", timestampConvention: "close-stamped" },
 };
 
 export function getInstrumentConfig(symbol: string): InstrumentConfig {
