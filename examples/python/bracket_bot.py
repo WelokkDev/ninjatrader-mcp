@@ -120,7 +120,7 @@ class BreakoutBot:
         self.handle_events(candle["close"])
         stamp = datetime.fromtimestamp(candle["timestamp"]).strftime("%H:%M:%S")
         if msg.get("backfill"):
-            log(f"bar {stamp} is a catch-up bar (closed well before delivery) — not acting on it")
+            log(f"bar {stamp} is a catch-up bar (a newer bar had already closed) — not acting on it")
             return
         log(
             f"bar {stamp} O {candle['open']} H {candle['high']} "

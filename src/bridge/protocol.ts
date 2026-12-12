@@ -187,16 +187,33 @@ export const barCloseMessageSchema = msg("bar_close", {
   symbol: z.string(),
   timeframe: z.string(),
   candle: candlePayloadSchema,
-  // Monotonic per subscription; a jump = undelivered bars, a reset = re-seed.
+  // Monotonic per AddOn subscription, kept across feed reconnects; a jump = bars that
+  // never reached the server, a reset = a new subscription.
   seq: z.number().optional(),
   contract: z.string().optional(), // resolved NT8 contract (e.g. "MNQ 09-26"); makes rolls visible
   dataSource: z.string().optional(), // feed; sim-feed bars rejected on ingest
-  backfill: z.boolean().optional(), // closed well before emission; act-on-close consumers skip these
+  // A newer bar had already closed when this one was sent (catch-up); act-on-close
+  // consumers skip these. The newest bar is never tagged, however late.
+  backfill: z.boolean().optional(),
   // Basis of THIS bar. Zod strips unknown keys, so omitting it would silently
   // discard what the AddOn computed.
   priceBasis: z.string().optional(),
 });
 export type BarCloseMessage = z.infer<typeof barCloseMessageSchema>;
+
+export const BARS_REBUILT_REASONS = ["feed_reconnect", "rollover"] as const;
+
+// NT8 re-created a live subscription. Bars that closed between the last one sent
+// and the new seed were never sent.
+export const barsRebuiltMessageSchema = msg("bars_rebuilt", {
+  symbol: z.string(),
+  timeframe: z.string(),
+  contract: z.string().nullable(),
+  reason: z.enum(BARS_REBUILT_REASONS),
+  seedLastTs: z.number(), // unix seconds of the seed's last bar; 0 when none or on failure
+  error: z.string().optional(), // the rebuild failed and the AddOn dropped the subscription
+});
+export type BarsRebuiltMessage = z.infer<typeof barsRebuiltMessageSchema>;
 
 export const subscribeBarsMessageSchema = reqMsg("subscribe_bars", {
   symbol: z.string(),
@@ -962,6 +979,7 @@ export const INBOUND_SCHEMAS = {
   instruments_update: instrumentsUpdateMessageSchema,
   candles_response: candlesResponseMessageSchema,
   bar_close: barCloseMessageSchema,
+  bars_rebuilt: barsRebuiltMessageSchema,
   session_calendar_response: sessionCalendarResponseMessageSchema,
   resolve_instrument_result: resolveInstrumentResultMessageSchema,
   ticks_response: ticksResponseMessageSchema,

@@ -1541,10 +1541,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 		private const int LiveSeedBarsBack      = 30;   // enough to establish the index baseline
 		private const int LiveSendQueueCapacity = 2048; // beyond this, bars drop (TS-side heal recovers)
-		private const int BackfillThresholdBars = 2;
-		// Floor: at 1s, 2 bar-widths is 2 s, and ordinary emit latency would mistag
-		// live bars backfill:true, stalling consumers that skip stale closes.
-		private const int BackfillThresholdMinSeconds = 30;
+
+		// bars_rebuilt "reason" values; the server's schema lists the same set.
+		private const string RebuildFeedReconnect = "feed_reconnect";
+		private const string RebuildRollover      = "rollover";
 
 		private class LiveSub
 		{
@@ -1553,7 +1553,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public string      Timeframe;
 			public string      TradingHoursTemplate; // internal key, for reconnect re-resolution
 			public string      Nt8TradingHours;      // NT8 name the server sent; null = use the map
-			public int         TfSeconds;
 			public Instrument  Instrument;
 			public string      Source;
 			public bool        Attested;
@@ -1652,6 +1651,23 @@ namespace NinjaTrader.NinjaScript.AddOns
 				"unsubscribe_ack " + symbol + "/" + timeframe + " id=" + id);
 		}
 
+		// Queued behind the sub's bars, so it reaches the server after the last bar sent before the outage.
+		private void QueueBarsRebuilt(LiveSub sub, string reason, long seedLastTs, string error)
+		{
+			var msg = new Dictionary<string, object>
+			{
+				{ "v",          1 },
+				{ "type",       "bars_rebuilt" },
+				{ "symbol",     sub.Symbol },
+				{ "timeframe",  sub.Timeframe },
+				{ "contract",   sub.Instrument != null ? sub.Instrument.FullName : null },
+				{ "reason",     reason },
+				{ "seedLastTs", seedLastTs },
+			};
+			if (error != null) msg["error"] = error;
+			QueueLiveSend(Json.Serialize(msg), "bars_rebuilt " + sub.Key + " (" + reason + ")");
+		}
+
 		private void HandleSubscribeBars(IDictionary<string, object> obj)
 		{
 			var id                   = GetString(obj, "id");
@@ -1693,7 +1709,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			if (periodType == BarsPeriodType.Day)
 			{
-				// tfSeconds and the server's gap/heal machinery are built on intraday grids.
 				SendErrorResponse(id, "subscribe_bars does not support '" + timeframe
 					+ "': daily bars are historical-fetch only. Use request_candles.");
 				return;
@@ -1725,8 +1740,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				return;
 			}
 
-			var key       = symbol + "|" + resolvedTf;
-			var tfSeconds = periodType == BarsPeriodType.Second ? periodValue : periodValue * 60;
+			var key = symbol + "|" + resolvedTf;
 
 			LiveSub sub;
 			lock (liveLock)
@@ -1752,7 +1766,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					Timeframe            = resolvedTf,
 					TradingHoursTemplate = tradingHoursTemplate,
 					Nt8TradingHours      = requestedNt8Name,
-					TfSeconds            = tfSeconds,
 					Instrument           = instrument,
 					Source               = resolution.Source,
 					Attested             = resolution.Attested,
@@ -1768,12 +1781,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ " | resolved=" + DescribeInstrument(instrument)
 				+ " | NT8 template='" + nt8TemplateName + "'");
 
-			StartLiveRequest(sub, periodType, periodValue, tradingHours, true);
+			StartLiveRequest(sub, periodType, periodValue, tradingHours, null);
 		}
 
+		// rebuildReason null: a subscribe, answered by acks. Otherwise a rebuild, reported by bars_rebuilt.
 		private void StartLiveRequest(LiveSub sub, BarsPeriodType periodType,
-			int periodValue, TradingHours tradingHours, bool ackPending)
+			int periodValue, TradingHours tradingHours, string rebuildReason)
 		{
+			var ackPending = rebuildReason == null;
 			BarsRequest req;
 			try
 			{
@@ -1797,6 +1812,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 				if (ackPending)
 					foreach (var fid in failIds)
 						SendErrorResponse(fid, "subscribe_bars BarsRequest construction failed: " + ex.Message);
+				else
+					QueueBarsRebuilt(sub, rebuildReason, 0, "BarsRequest construction failed: " + ex.Message);
 				Log("live BarsRequest construction failed for " + sub.Key + ": " + ex.Message);
 				return;
 			}
@@ -1833,6 +1850,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 								foreach (var nid in nackIds)
 									SendErrorResponse(nid, "subscribe_bars seed failed: "
 										+ errorCode + " — " + (errorMessage ?? ""));
+							else
+								QueueBarsRebuilt(sub, rebuildReason, 0, "seed failed: "
+									+ errorCode + " — " + (errorMessage ?? ""));
 							return;
 						}
 
@@ -1849,15 +1869,23 @@ namespace NinjaTrader.NinjaScript.AddOns
 							LiveSub cur;
 							stillWanted = liveSubs.TryGetValue(sub.Key, out cur)
 								&& object.ReferenceEquals(cur, sub);
+							ackIds = new List<string>(sub.PendingAckIds);
+							sub.PendingAckIds.Clear();
 							if (stillWanted)
 							{
+								// Queued before Seeded lets bars through, so the server hears of
+								// the new seed ahead of the first bar from it.
+								if (ackPending)
+									foreach (var aid in ackIds)
+										QueueSubscribeAck(aid, sub.Symbol, sub.Timeframe,
+											sub.Instrument.FullName, sub.Source, sub.Attested, seedCount, seedLastTs, false);
+								else
+									QueueBarsRebuilt(sub, rebuildReason, seedLastTs, null);
 								// The last seeded bar counts as forming: no first-close
 								// drop, no history replay.
 								sub.LastMaxIndex = seedCount - 1;
 								sub.Seeded       = true;
 							}
-							ackIds = new List<string>(sub.PendingAckIds);
-							sub.PendingAckIds.Clear();
 						}
 						if (!stillWanted)
 						{
@@ -1869,12 +1897,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 									SendErrorResponse(uid, "subscribe_bars: unsubscribed while the seed was in flight");
 							return;
 						}
-						Log("subscribe_bars seeded " + sub.Key + ": " + seedCount
-							+ " bars, lastTs=" + seedLastTs);
-						if (ackPending)
-							foreach (var aid in ackIds)
-								QueueSubscribeAck(aid, sub.Symbol, sub.Timeframe,
-									sub.Instrument.FullName, sub.Source, sub.Attested, seedCount, seedLastTs, false);
+						Log((ackPending ? "subscribe_bars seeded " : "rebuilt (" + rebuildReason + ") ")
+							+ sub.Key + ": " + seedCount + " bars, lastTs=" + seedLastTs);
 					}
 					catch (Exception ex)
 					{
@@ -1896,6 +1920,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 				if (ackPending)
 					foreach (var fid in failIds)
 						SendErrorResponse(fid, "subscribe_bars BarsRequest.Request threw: " + ex.Message);
+				else
+					QueueBarsRebuilt(sub, rebuildReason, 0, "BarsRequest.Request threw: " + ex.Message);
 				Log("live BarsRequest.Request threw for " + sub.Key + ": " + ex.Message);
 			}
 		}
@@ -1918,7 +1944,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 					var series = e.BarsSeries;
 					if (series == null) return;
-					var nowUnix = (long) (DateTime.UtcNow - UnixEpoch).TotalSeconds;
 					var barSource = ClassifyDataSource();
 					// Labelled like the historical bars they share a table with. Both policies
 					// leave the front month unshifted, but a later policy change must show.
@@ -1951,11 +1976,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 									{ "volume",    (double) series.GetVolume(i) },
 								} },
 						};
-						// Tag stale catch-up bars so act-on-close consumers skip them.
-						var staleAfter = Math.Max(
-							(long) BackfillThresholdBars * sub.TfSeconds,
-							(long) BackfillThresholdMinSeconds);
-						if (nowUnix - ts > staleAfter)
+						// Several bars closing in one update is NT8 catching up: all but the newest are history.
+						if (i < newMax - 1)
 							msg["backfill"] = true;
 						payloads.Add(Json.Serialize(msg));
 					}
@@ -2069,6 +2091,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{
 						Log("rebind " + sub.Key + " failed to re-resolve TF: " + tfError);
 						lock (liveLock) { liveSubs.Remove(sub.Key); }
+						QueueBarsRebuilt(sub, RebuildRollover, 0, "could not re-resolve the timeframe: " + tfError);
 						continue;
 					}
 					TradingHours tradingHours;
@@ -2079,6 +2102,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{
 						Log("rebind " + sub.Key + " failed to re-resolve TradingHours: " + thError);
 						lock (liveLock) { liveSubs.Remove(sub.Key); }
+						QueueBarsRebuilt(sub, RebuildRollover, 0, "could not re-resolve the trading hours: " + thError);
 						continue;
 					}
 					lock (liveLock)
@@ -2088,7 +2112,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 						sub.Attested   = r.Attested;
 						sub.Seeded     = false;
 					}
-					StartLiveRequest(sub, periodType, periodValue, tradingHours, false);
+					StartLiveRequest(sub, periodType, periodValue, tradingHours, RebuildRollover);
 				}
 			}
 		}
@@ -2116,6 +2140,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{
 					Log("recreate " + sub.Key + " failed to re-resolve TF: " + tfError);
 					lock (liveLock) { liveSubs.Remove(sub.Key); }
+					QueueBarsRebuilt(sub, RebuildFeedReconnect, 0, "could not re-resolve the timeframe: " + tfError);
 					continue;
 				}
 				TradingHours tradingHours;
@@ -2126,10 +2151,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 				{
 					Log("recreate " + sub.Key + " failed to re-resolve TradingHours: " + thError);
 					lock (liveLock) { liveSubs.Remove(sub.Key); }
+					QueueBarsRebuilt(sub, RebuildFeedReconnect, 0, "could not re-resolve the trading hours: " + thError);
 					continue;
 				}
 
-				StartLiveRequest(sub, periodType, periodValue, tradingHours, false);
+				StartLiveRequest(sub, periodType, periodValue, tradingHours, RebuildFeedReconnect);
 			}
 		}
 

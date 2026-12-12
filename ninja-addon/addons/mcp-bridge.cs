@@ -278,8 +278,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 			try
 			{
-				if (connectionStatusUpdate.Status == ConnectionStatus.Connected
-					&& connectionStatusUpdate.PreviousStatus != ConnectionStatus.Connected)
+				var ordersBack = connectionStatusUpdate.Status == ConnectionStatus.Connected
+					&& connectionStatusUpdate.PreviousStatus != ConnectionStatus.Connected;
+				// The price feed can drop and return on its own while orders stay connected.
+				var pricesBack = connectionStatusUpdate.PriceStatus == ConnectionStatus.Connected
+					&& connectionStatusUpdate.PreviousPriceStatus != ConnectionStatus.Connected;
+				if (ordersBack || pricesBack)
 				{
 					string connName = "?";
 					try
@@ -289,11 +293,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 							connName = connectionStatusUpdate.Connection.Options.Name;
 					}
 					catch { /* name is best-effort */ }
-					Log("provider (re)connected (" + connName + ": "
-						+ connectionStatusUpdate.PreviousStatus + " -> Connected) — recreating live BarsRequests");
+					Log("provider (re)connected (" + connName
+						+ ": orders " + connectionStatusUpdate.PreviousStatus + " -> " + connectionStatusUpdate.Status
+						+ ", price feed " + connectionStatusUpdate.PreviousPriceStatus + " -> " + connectionStatusUpdate.PriceStatus
+						+ ") — recreating live BarsRequests");
 					Task.Run(() =>
 					{
 						RecreateAllLiveSubs();
+						if (!ordersBack) return;
 						// A reconnect can add accounts and drop events.
 						WireAccounts();
 						SendPositionSync("provider reconnect");
@@ -455,6 +462,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 		{
 			"place_order", "place_oco", "cancel_order", "cancel_all", "flatten", "change_order",
 			"set_indicator_params", "request_ticks.v2", "connect_feed", "times.nt8_zone",
+			"subscribe_bars.v2",
 		};
 
 		private async Task SendHelloAsync(ClientWebSocket ws, CancellationToken ct)

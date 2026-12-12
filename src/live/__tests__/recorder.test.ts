@@ -1,15 +1,10 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import Database from "better-sqlite3";
 import { mkdtempSync, readdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { initializeSchema } from "../../db/schema.js";
-import {
-  LiveBarRecorder,
-  longestMissingRunSecs,
-  missingStampsBetween,
-} from "../recorder.js";
-import { GAP_MIN_SPAN_SECS } from "../heal.js";
+import { LiveBarRecorder, type SeqJump } from "../recorder.js";
 import type { BarCloseMessage } from "../../bridge/protocol.js";
 
 const unix = (y: number, mo1: number, d: number, h: number): number =>
@@ -51,17 +46,16 @@ function bar(over: {
 }
 
 function makeRecorder(over: {
-  onGap?: (g: { symbol: string; timeframe: string; fromTs: number; toTs: number }) => void;
+  onSeqJump?: (j: SeqJump) => void;
   ringCapacity?: number;
-  db?: Database.Database;
   dir?: string;
 } = {}) {
   return new LiveBarRecorder({
-    db: over.db ?? memDb(),
+    db: memDb(),
     dir: over.dir ?? mkdtempSync(join(tmpdir(), "live-rec-")),
     ringCapacity: over.ringCapacity ?? 500,
     nowMs: () => (t5(300) + 1) * 1000,
-    onGap: over.onGap,
+    onSeqJump: over.onSeqJump,
   });
 }
 
@@ -91,145 +85,107 @@ describe("rings and counters", () => {
     expect(rec.recent({ limit: 10 })).toHaveLength(1);
     expect(rec.status()[0].outOfOrderCount).toBe(1);
   });
+
+  it("keeps the backfill tag on the recorded bar", () => {
+    const rec = makeRecorder();
+    rec.record(bar({ ts: t5(1), seq: 1, backfill: true }));
+    expect(rec.recent({ limit: 1 })[0].backfill).toBe(true);
+  });
 });
 
-describe("gap detection (session-aware)", () => {
-  it("contiguous grid stamps raise no gap", () => {
-    const gaps: unknown[] = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    rec.record(bar({ ts: t5(1) }));
-    rec.record(bar({ ts: t5(2) }));
-    rec.record(bar({ ts: t5(3) }));
-    expect(gaps).toHaveLength(0);
+describe("loss evidence", () => {
+  it("a silent 1s stretch with unbroken seq is a quiet market, not a gap", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
+    const t = DAY_START + 3_600;
+    rec.record(bar({ ts: t, timeframe: "1s", seq: 1 }));
+    rec.record(bar({ ts: t + 200, timeframe: "1s", seq: 2 }));
+    expect(jumps).toHaveLength(0);
     expect(rec.status()[0].gapCount).toBe(0);
   });
 
-  it("a skipped stamp mid-session raises a gap with the exact missing bounds", () => {
-    const gaps: Array<{ fromTs: number; toTs: number }> = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    rec.record(bar({ ts: t5(1) }));
-    rec.record(bar({ ts: t5(4) }));
-    expect(gaps).toHaveLength(1);
-    expect(gaps[0].fromTs).toBe(t5(2));
-    expect(gaps[0].toTs).toBe(t5(3));
-    expect(rec.status()[0].gapCount).toBe(1);
-    expect(rec.status()[0].lastGapAt).not.toBeNull();
+  it("the weekend break with unbroken seq is not a gap", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
+    rec.record(bar({ ts: DAY_END, seq: 7 }));
+    rec.record(bar({ ts: SUNDAY_OPEN + 300, seq: 8 }));
+    expect(jumps).toHaveLength(0);
   });
 
-  it("Friday close → Sunday open is contiguous (no weekend false gap)", () => {
-    const gaps: unknown[] = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    rec.record(bar({ ts: DAY_END }));            // last 5m bar of Friday's day
-    rec.record(bar({ ts: SUNDAY_OPEN + 300 }));  // first 5m bar of Monday's day
-    expect(gaps).toHaveLength(0);
-  });
-
-  it("backfill bars never trigger gap detection but advance the cursor forward", () => {
-    const gaps: unknown[] = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    rec.record(bar({ ts: t5(1) }));
-    rec.record(bar({ ts: t5(5), backfill: true })); // stale catch-up burst
-    rec.record(bar({ ts: t5(6) }));                 // next live bar: contiguous with t5(5)
-    expect(gaps).toHaveLength(0);
-    expect(rec.status()[0].lastReceivedTs).toBe(t5(6));
-  });
-
-  it("seq jumps are counted separately; seq resets are tolerated", () => {
-    const gaps: unknown[] = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
+  it("a seq jump is a loss, anchored on the last bar received before it", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
     rec.record(bar({ ts: t5(1), seq: 1 }));
-    rec.record(bar({ ts: t5(2), seq: 5 })); // jump, but ts contiguous
-    rec.record(bar({ ts: t5(3), seq: 1 })); // reset (AddOn re-subscribed)
-    expect(rec.status()[0].seqJumps).toBe(1);
-    expect(gaps).toHaveLength(0);
+    rec.record(bar({ ts: t5(2), seq: 5 }));
+    expect(jumps).toEqual([{ symbol: "NQ", timeframe: "5m", sinceTs: t5(1) }]);
+    expect(rec.status()[0]).toMatchObject({
+      gapCount: 1,
+      seqJumps: 1,
+      lastGapCause: "seq_jump",
+      lastGapAt: t5(300) + 1,
+    });
   });
 
-  it("an unknown symbol records without crashing and without gap machinery", () => {
-    const gaps: unknown[] = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    rec.record(bar({ ts: t5(1), symbol: "ZZZ" }));
-    rec.record(bar({ ts: t5(9), symbol: "ZZZ" }));
-    expect(rec.recent({ symbol: "ZZZ", limit: 10 })).toHaveLength(2);
-    expect(gaps).toHaveLength(0);
-  });
-});
-
-describe("longestMissingRunSecs", () => {
-  it("measures a contiguous run, not the first-to-last extent", () => {
-    // Two 3s clusters 176,400s apart (the weekend break): the extent is the
-    // whole weekend, the longest actual run is 3 seconds.
-    const missing = [100, 101, 102, 176_500, 176_501, 176_502];
-    expect(missing[missing.length - 1] - missing[0] + 1).toBe(176_403); // old measure
-    expect(longestMissingRunSecs(missing, 1)).toBe(3);
+  it("a skipped duplicate or late bar still uses its seq, so the next bar is not a jump", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
+    rec.record(bar({ ts: t5(2), seq: 1 }));
+    rec.record(bar({ ts: t5(2), seq: 2 }));
+    rec.record(bar({ ts: t5(1), seq: 3 }));
+    rec.record(bar({ ts: t5(3), seq: 4 }));
+    expect(jumps).toHaveLength(0);
+    expect(rec.status()[0]).toMatchObject({ dupCount: 1, outOfOrderCount: 1, gapCount: 0 });
   });
 
-  it("is period-aware and degenerate-safe", () => {
-    expect(longestMissingRunSecs([300, 600, 900], 300)).toBe(900);
-    expect(longestMissingRunSecs([300, 1200], 300)).toBe(300);
-    expect(longestMissingRunSecs([], 1)).toBe(0);
-    expect(longestMissingRunSecs([100], 0)).toBe(0); // unknown TF → no period
-  });
-});
-
-describe("sparse-TF heal floor (GAP_MIN_SPAN_SECS)", () => {
-  it("does NOT heal a few tickless 1s buckets either side of the weekend break", () => {
-    const gaps: Array<{ fromTs: number; toTs: number }> = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    // Last 1s bar of Friday arrives 3s before the close, first of Monday 3s
-    // after the reopen — 5 genuinely absent seconds, split by a ~49h break.
-    rec.record(bar({ ts: DAY_END - 3, timeframe: "1s" }));
-    rec.record(bar({ ts: SUNDAY_OPEN + 3, timeframe: "1s" }));
-
-    // The gap is still SEEN (diagnostics stay honest)...
-    expect(rec.status()[0].gapCount).toBe(1);
-    // ...but no heal is requested: the longest real run is 3s, far under 180s.
-    expect(gaps).toHaveLength(0);
-    expect(GAP_MIN_SPAN_SECS["1s"]).toBe(180);
+  it("a seq jump that lands on a duplicate is still a loss", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
+    rec.record(bar({ ts: t5(2), seq: 1 }));
+    rec.record(bar({ ts: t5(2), seq: 5 }));
+    expect(jumps).toEqual([{ symbol: "NQ", timeframe: "5m", sinceTs: t5(2) }]);
+    expect(rec.status()[0]).toMatchObject({ dupCount: 1, seqJumps: 1 });
   });
 
-  it("still heals a genuine contiguous 1s outage at or above the floor", () => {
-    const gaps: Array<{ fromTs: number; toTs: number }> = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    const t = DAY_START + 3_600;
-    rec.record(bar({ ts: t, timeframe: "1s" }));
-    rec.record(bar({ ts: t + 201, timeframe: "1s" })); // 200s contiguous hole
-    expect(gaps).toHaveLength(1);
-    expect(gaps[0].fromTs).toBe(t + 1);
-    expect(gaps[0].toTs).toBe(t + 200);
+  it("a seq reset is a new subscription, not a loss", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
+    rec.record(bar({ ts: t5(1), seq: 41 }));
+    rec.record(bar({ ts: t5(2), seq: 1 }));
+    rec.record(bar({ ts: t5(3), seq: 2 }));
+    expect(jumps).toHaveLength(0);
+    expect(rec.status()[0].seqJumps).toBe(0);
   });
 
-  it("suppresses a sub-floor mid-session 1s lull but still counts it", () => {
-    const gaps: unknown[] = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    const t = DAY_START + 3_600;
-    rec.record(bar({ ts: t, timeframe: "1s" }));
-    rec.record(bar({ ts: t + 60, timeframe: "1s" })); // 59s hole, under 180s
-    expect(gaps).toHaveLength(0);
-    expect(rec.status()[0].gapCount).toBe(1);
-    expect(rec.status()[0].lastGapAt).not.toBeNull();
+  it("after resetSeq the next seq is a new baseline, so a reconnect counts once", () => {
+    const jumps: SeqJump[] = [];
+    const rec = makeRecorder({ onSeqJump: (j) => jumps.push(j) });
+    rec.record(bar({ ts: t5(1), seq: 1 }));
+    rec.resetSeq();
+    rec.record(bar({ ts: t5(4), seq: 9 }));
+    expect(jumps).toHaveLength(0);
+    expect(rec.lastReceivedTs("NQ", "5m")).toBe(t5(4));
   });
 
-  it("heals a 1m outage only once it reaches 5 minutes", () => {
-    const gaps: Array<{ fromTs: number; toTs: number }> = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    const t = DAY_START + 3_600;
-    rec.record(bar({ ts: t, timeframe: "1m" }));
-    rec.record(bar({ ts: t + 3 * 60, timeframe: "1m" })); // 2 empty minutes
-    expect(gaps).toHaveLength(0);
-    rec.record(bar({ ts: t + 9 * 60, timeframe: "1m" })); // 5 empty minutes
-    expect(gaps).toEqual([
-      expect.objectContaining({ fromTs: t + 4 * 60, toTs: t + 8 * 60 }),
+  it("noteLoss counts a cause the recorder cannot see, even before any bar", () => {
+    const rec = makeRecorder();
+    rec.noteLoss("NQ", "1s", "feed_reconnect");
+    expect(rec.status()).toEqual([
+      expect.objectContaining({
+        symbol: "NQ",
+        timeframe: "1s",
+        count: 0,
+        gapCount: 1,
+        lastGapCause: "feed_reconnect",
+      }),
     ]);
+    expect(rec.lastReceivedTs("NQ", "1s")).toBeNull();
   });
 
-  it("leaves floor-0 timeframes (5m) healing on any missing stamp", () => {
-    const gaps: Array<{ fromTs: number; toTs: number }> = [];
-    const rec = makeRecorder({ onGap: (g) => gaps.push(g) });
-    expect(GAP_MIN_SPAN_SECS["5m"]).toBe(0);
-    rec.record(bar({ ts: t5(1) }));
-    rec.record(bar({ ts: t5(3) })); // one missing 5m stamp
-    expect(gaps).toHaveLength(1);
-    expect(gaps[0].fromTs).toBe(t5(2));
+  it("an unknown symbol records without crashing", () => {
+    const rec = makeRecorder();
+    rec.record(bar({ ts: t5(1), symbol: "ZZZ", seq: 1 }));
+    rec.record(bar({ ts: t5(9), symbol: "ZZZ", seq: 2 }));
+    expect(rec.recent({ symbol: "ZZZ", limit: 10 })).toHaveLength(2);
   });
 });
 
@@ -240,17 +196,5 @@ describe("JSONL diagnostics", () => {
     rec.record(bar({ ts: t5(1) }));
     const files = readdirSync(dir);
     expect(files).toEqual(["live-bars-NQ-5m-2026-05-01.jsonl"]);
-  });
-});
-
-describe("missingStampsBetween", () => {
-  it("returns the exact stamps strictly between prev and cur", () => {
-    const db = memDb();
-    expect(missingStampsBetween(db, "NQ", "5m", t5(1), t5(4))).toEqual([t5(2), t5(3)]);
-  });
-
-  it("bridges the weekend with no phantom stamps", () => {
-    const db = memDb();
-    expect(missingStampsBetween(db, "NQ", "5m", DAY_END, SUNDAY_OPEN + 300)).toEqual([]);
   });
 });

@@ -7,6 +7,9 @@ export const PRE_CAPS_ADDON_CAPS: readonly string[] = ["place_order"];
 /** Advertised once the AddOn converts times through NT8's own zone; older AddOns assumed US Eastern. */
 export const NT8_ZONE_CAP = "times.nt8_zone";
 
+/** Advertised once the AddOn sends bars_rebuilt when NT8 re-creates a live subscription. */
+export const BARS_REBUILT_CAP = "subscribe_bars.v2";
+
 const RECOMPILE =
   "recompile: copy every ninja-addon/addons/mcp-bridge*.cs into NT8 and press F5 in the NinjaScript Editor";
 
@@ -39,5 +42,14 @@ export function staleZoneError(
   return (
     `NT8's time zone is "${timeZone}" but the connected AddOn converts bar times as US Eastern, ` +
     `so every bar it sends is stamped wrong — ${RECOMPILE}`
+  );
+}
+
+/** Non-null when the connected AddOn re-creates live subscriptions without telling the server. */
+export function silentRebuildWarning(caps: readonly string[] | null | undefined): string | null {
+  if (caps?.includes(BARS_REBUILT_CAP)) return null;
+  return (
+    "the connected AddOn re-creates live bar subscriptions after a feed reconnect or rollover without " +
+    `saying so, so bars lost there are never asked for and live_feed_status shows no gap — ${RECOMPILE}`
   );
 }

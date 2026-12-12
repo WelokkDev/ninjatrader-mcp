@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { NT8_ZONE_CAP } from "../../src/bridge/caps.js";
-import { INBOUND_SCHEMAS, OUTBOUND_SCHEMAS } from "../../src/bridge/protocol.js";
+import { BARS_REBUILT_CAP, NT8_ZONE_CAP } from "../../src/bridge/caps.js";
+import { BARS_REBUILT_REASONS, INBOUND_SCHEMAS, OUTBOUND_SCHEMAS } from "../../src/bridge/protocol.js";
 import { REGISTRY } from "../../src/core/sessions/registry.js";
 import { CME_US_INDEX_FUTURES_ETH } from "../../src/core/sessions/templates.js";
 import {
@@ -236,7 +236,22 @@ describe("constants", () => {
     );
   });
 
-  it.each(["connect_feed", NT8_ZONE_CAP])("the AddOn advertises %s in its caps", (cap) => {
+  it("bars_rebuilt reasons are the AddOn's Rebuild constants", () => {
+    const reasons = [...cs.src.matchAll(/const\s+string\s+Rebuild\w+\s*=\s*"(\w+)"\s*;/g)].map((m) => m[1]);
+    expect(sorted(reasons)).toEqual(sorted(BARS_REBUILT_REASONS));
+  });
+
+  it("a new seed is announced before its first bar can be sent", () => {
+    const gates = [...cs.codeMatches(/sub\.Seeded\s*=\s*true/)];
+    expect(gates, "expected one place that opens the Seeded gate").toHaveLength(1);
+    const gate = gates[0].index!;
+    const lockOpen = cs.masked.indexOf("{", cs.masked.lastIndexOf("lock (liveLock)", gate));
+    expect(cs.closing(lockOpen), "the gate opens outside liveLock").toBeGreaterThan(gate);
+    expect([...cs.codeMatches(/QueueSubscribeAck\(/, lockOpen, gate)]).toHaveLength(1);
+    expect([...cs.codeMatches(/QueueBarsRebuilt\(/, lockOpen, gate)]).toHaveLength(1);
+  });
+
+  it.each(["connect_feed", NT8_ZONE_CAP, BARS_REBUILT_CAP])("the AddOn advertises %s in its caps", (cap) => {
     const m = /WriteCaps\s*=\s*new\[\]\s*\{([^}]*)\}/.exec(cs.src);
     expect(m, "WriteCaps initializer not found").not.toBeNull();
     expect([...m![1].matchAll(/"([\w.]+)"/g)].map((c) => c[1])).toContain(cap);

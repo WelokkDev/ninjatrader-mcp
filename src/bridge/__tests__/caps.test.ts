@@ -1,6 +1,13 @@
 import { describe, it, expect } from "vitest";
 import type { WebSocket } from "ws";
-import { capsError, NT8_ZONE_CAP, PRE_CAPS_ADDON_CAPS, staleZoneError } from "../caps.js";
+import {
+  BARS_REBUILT_CAP,
+  capsError,
+  NT8_ZONE_CAP,
+  PRE_CAPS_ADDON_CAPS,
+  silentRebuildWarning,
+  staleZoneError,
+} from "../caps.js";
 import { BridgeRequestError, ConnectionManager } from "../connection.js";
 
 describe("capsError", () => {
@@ -63,6 +70,18 @@ describe("ConnectionManager.getCaps", () => {
     listeners.get("message")!(JSON.stringify({ v: 1, type: "hello", ntVersion: "NT8", instruments: [] }) as never);
     expect(cm.getCaps()).toBeNull();
     listeners.get("close")!(1000 as never, Buffer.from("") as never);
+  });
+});
+
+describe("silentRebuildWarning", () => {
+  it("flags an AddOn that does not advertise bars_rebuilt, caps or no caps", () => {
+    expect(silentRebuildWarning(["connect_feed", NT8_ZONE_CAP])).toMatch(/feed reconnect.*recompile/);
+    expect(silentRebuildWarning(null)).not.toBeNull();
+    expect(silentRebuildWarning(undefined)).not.toBeNull();
+  });
+
+  it("passes an AddOn that advertises it", () => {
+    expect(silentRebuildWarning([BARS_REBUILT_CAP])).toBeNull();
   });
 });
 

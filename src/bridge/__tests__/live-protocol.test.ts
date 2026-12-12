@@ -3,6 +3,7 @@ import {
   encode,
   parseMessage,
   type BarCloseMessage,
+  type BarsRebuiltMessage,
   type HelloMessage,
   type SubscribeAckMessage,
   type SubscribeBarsMessage,
@@ -117,6 +118,39 @@ describe("bar_close optional live fields", () => {
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.reason).toContain("seq");
+  });
+});
+
+describe("bars_rebuilt parsing", () => {
+  const base = {
+    v: 1,
+    type: "bars_rebuilt",
+    symbol: "MNQ",
+    timeframe: "1s",
+    contract: "MNQ 12-26",
+    reason: "feed_reconnect",
+    seedLastTs: 1789000200,
+  };
+
+  it("parses a rebuild and a failed one", () => {
+    const ok = parseMessage(JSON.stringify(base));
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+    expect((ok.message as BarsRebuiltMessage).error).toBeUndefined();
+
+    const failed = parseMessage(
+      JSON.stringify({ ...base, contract: null, seedLastTs: 0, error: "seed failed: UserAbort" }),
+    );
+    expect(failed.ok).toBe(true);
+    if (!failed.ok) return;
+    expect((failed.message as BarsRebuiltMessage).error).toBe("seed failed: UserAbort");
+  });
+
+  it("rejects a reason the server does not know", () => {
+    const res = parseMessage(JSON.stringify({ ...base, reason: "restart" }));
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.reason).toContain("reason");
   });
 });
 

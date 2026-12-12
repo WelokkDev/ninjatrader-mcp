@@ -8,27 +8,23 @@ import {
 } from "../bridge/index.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
 import { loadCalendar } from "../core/sessions/calendar.js";
-import {
-  sessionDayContaining,
-  sessionDaysOverlapping,
-} from "../core/sessions/session-day.js";
-import { expectedRawGrid } from "../core/cache/purge.js";
 import { ensureCached } from "../core/cache/fill.js";
 import { isValidCandle } from "../bridge/ingest.js";
 import type { EnsureBarsSummary, ResolutionSummary } from "../bridge/consumer.js";
-import { staleZoneError } from "../bridge/caps.js";
+import { silentRebuildWarning, staleZoneError } from "../bridge/caps.js";
 import { isInboundType } from "../bridge/protocol.js";
 import type {
   BarCloseMessage,
+  BarsRebuiltMessage,
   HelloMessage,
   PositionEventMessage,
   PositionSyncMessage,
   SubscribeAckMessage,
 } from "../bridge/protocol.js";
-import { LiveSubscriptionRegistry, type LiveTimeframe } from "./registry.js";
-import { LiveBarRecorder, missingStampsBetween } from "./recorder.js";
-import { GapHealer, HEAL_MAX_WINDOW_SECS, TF_SECS } from "./heal.js";
-import { Bus, LiveFeedBus } from "./bus.js";
+import { LiveSubscriptionRegistry, type EnsureResult, type LiveTimeframe } from "./registry.js";
+import { LiveBarRecorder } from "./recorder.js";
+import { GapHealer, type CatchUpCause } from "./heal.js";
+import { Bus, LiveFeedBus, type LiveBarEvent } from "./bus.js";
 import { PositionFeed, type PositionBroadcast } from "./positions.js";
 import { consumerHub } from "../bridge/consumer.js";
 
@@ -54,10 +50,13 @@ export interface LiveFeedRuntime {
   positions: PositionFeed;
   positionBus: Bus<PositionBroadcast>;
   handleBarClose(msg: BarCloseMessage): void;
+  handleBarsRebuilt(msg: BarsRebuiltMessage): void;
   handleSubscribeAck(msg: SubscribeAckMessage): void;
   handlePositionSync(msg: PositionSyncMessage): void;
   handlePositionEvent(msg: PositionEventMessage): void;
   handleHello(msg: HelloMessage): Promise<void>;
+  /** registry.ensure, plus an ask for the bars a new upstream subscription will not send. */
+  ensure(symbol: string, timeframe: LiveTimeframe, source: string): Promise<EnsureResult>;
   /** /feed ensure_bars: fill cache gaps at a raw TF (get_candles fill path). */
   ensureBars(
     symbol: string,
@@ -83,15 +82,44 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
     nowUnix: deps.nowUnix,
   });
   const bus = new LiveFeedBus();
+
+  // A stream's bars wait here while its catch-up is out, so a consumer that reads
+  // the cache on each bar finds the caught-up bars before it moves past them.
+  const held = new Map<string, LiveBarEvent[]>();
+
+  const release = (key: string): void => {
+    const events = held.get(key);
+    held.delete(key);
+    events?.forEach((e, i) => bus.publish(i < events.length - 1 ? { ...e, backfill: true } : e));
+  };
+
+  const hold = (key: string): void => {
+    if (!held.has(key)) held.set(key, []);
+  };
+
+  const catchUp = (
+    symbol: string,
+    timeframe: LiveTimeframe,
+    cause: CatchUpCause,
+    sinceTs: number | null,
+  ): void => {
+    const key = `${symbol}:${timeframe}`;
+    if (sinceTs === null) {
+      console.error(`[live-feed] ${key} (${cause}): no bar received or cached to ask from; get_candles fills history`);
+      if (!healer.busy(symbol, timeframe)) release(key);
+      return;
+    }
+    hold(key);
+    void healer.heal({ symbol, timeframe, cause, sinceTs }).finally(() => {
+      if (!healer.busy(symbol, timeframe)) release(key);
+    });
+  };
+
   const recorder = new LiveBarRecorder({
     db: deps.db,
     dir: deps.recorderDir,
     nowMs: deps.nowMs,
-    onGap: (gap) => {
-      void healer.heal(gap).then((r) => {
-        if (!r.requested) console.error(`[live-feed] gap heal declined: ${r.reason}`);
-      });
-    },
+    onSeqJump: (jump) => catchUp(jump.symbol, jump.timeframe, "seq_jump", jump.sinceTs),
   });
   const positionBus = new Bus<PositionBroadcast>();
   const positions = new PositionFeed({
@@ -109,6 +137,10 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
   // Live bar closes feed open-trade excursions and the freshest-price marks.
   bus.subscribe((e) => positions.noteBar(e));
 
+  // Read before a subscribe or replay goes out: a bar arriving after it would move this past the hole.
+  const lastBarOnHand = (symbol: string, timeframe: LiveTimeframe): number | null =>
+    recorder.lastReceivedTs(symbol, timeframe) ?? newestCachedTs(deps.db, symbol, timeframe);
+
   const handleBarClose = (msg: BarCloseMessage): void => {
     // Same gate as cache ingest: a bar too corrupt for the cache never
     // reaches the recorder, the registry cursor, or a /feed bot.
@@ -120,7 +152,7 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
     }
     recorder.record(msg);
     registry.noteBar(msg);
-    bus.publish({
+    const event: LiveBarEvent = {
       symbol: msg.symbol,
       timeframe: msg.timeframe,
       candle: msg.candle,
@@ -128,7 +160,39 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
       ...(msg.backfill ? { backfill: true } : {}),
       ...(msg.contract ? { contract: msg.contract } : {}),
       receivedAtMs: deps.nowMs ? deps.nowMs() : Date.now(),
-    });
+    };
+    const waiting = held.get(`${msg.symbol}:${msg.timeframe}`);
+    if (waiting) waiting.push(event);
+    else bus.publish(event);
+  };
+
+  const handleBarsRebuilt = (msg: BarsRebuiltMessage): void => {
+    const key = `${msg.symbol}:${msg.timeframe}`;
+    if (!registry.noteRebuilt(msg)) {
+      console.error(`[live-feed] bars_rebuilt for ${key}, which is not subscribed here; ignored`);
+      return;
+    }
+    if (msg.error) {
+      console.error(
+        `[live-feed] NT8 dropped ${key} after a ${msg.reason}: ${msg.error} — subscribing again or the next bridge reconnect restores it`,
+      );
+    }
+    recorder.noteLoss(msg.symbol, msg.timeframe, msg.reason);
+    const timeframe = msg.timeframe as LiveTimeframe;
+    catchUp(msg.symbol, timeframe, msg.reason, lastBarOnHand(msg.symbol, timeframe));
+  };
+
+  const ensure = async (
+    symbol: string,
+    timeframe: LiveTimeframe,
+    source: string,
+  ): Promise<EnsureResult> => {
+    const live = registry.list().some((s) => s.symbol === symbol && s.timeframe === timeframe && s.acked);
+    const since = lastBarOnHand(symbol, timeframe);
+    const res = await registry.ensure(symbol, timeframe, source);
+    // A new subscription only sends bars that close after its seed.
+    if (!live && res.ok) catchUp(symbol, timeframe, "subscribe", since);
+    return res;
   };
 
   const handleSubscribeAck = (msg: SubscribeAckMessage): void => {
@@ -139,32 +203,31 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
     const staleZone = staleZoneError(msg.caps, msg.timeZone);
     if (staleZone) warn(`[live-feed] bar requests will be refused until the AddOn is updated: ${staleZone}`);
 
+    const silentRebuild = silentRebuildWarning(msg.caps);
+    if (silentRebuild) warn(`[live-feed] ${silentRebuild}`);
+
+    recorder.resetSeq();
+    // Held from here but asked after the replay: a subscription the replay re-creates
+    // only sends bars that close after its seed, and an ask sent now would end before it.
+    const lost = registry.list().map(({ symbol, timeframe }) => {
+      recorder.noteLoss(symbol, timeframe, "bridge_reconnect");
+      hold(`${symbol}:${timeframe}`);
+      return { symbol, timeframe, since: lastBarOnHand(symbol, timeframe) };
+    });
+
     const replay = await registry.replayAll();
     if (replay.replayed + replay.failed > 0) {
       console.error(
         `[live-feed] hello replay: ${replay.replayed} re-subscribed, ${replay.failed} failed`,
       );
     }
+    for (const s of lost) catchUp(s.symbol, s.timeframe, "bridge_reconnect", s.since);
 
-    // Position replay runs before the (slow) bar catch-up heals — position
-    // truth should not wait behind history.
     try {
       await positions.replay();
     } catch (err) {
       const m = err instanceof Error ? err.message : String(err);
       console.error(`[position-feed] hello replay failed: ${m}`);
-    }
-
-    // Catch-up: heal between what the cache holds and the newest bar that
-    // must exist by now. Falls back to the last completed session-day when
-    // the market is closed (a restart-over-weekend still heals Friday's tail).
-    for (const sub of registry.list()) {
-      try {
-        await catchUp(deps.db, sub.symbol, sub.timeframe, nowUnix(), healer);
-      } catch (err) {
-        const m = err instanceof Error ? err.message : String(err);
-        console.error(`[live-feed] catch-up ${sub.symbol}:${sub.timeframe} failed: ${m}`);
-      }
     }
   };
 
@@ -227,67 +290,21 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
     positions,
     positionBus,
     handleBarClose,
+    handleBarsRebuilt,
     handleSubscribeAck,
     handlePositionSync,
     handlePositionEvent,
     handleHello,
+    ensure,
     ensureBars,
   };
 }
 
-async function catchUp(
-  db: Database,
-  symbol: string,
-  timeframe: LiveTimeframe,
-  now: number,
-  healer: GapHealer,
-): Promise<void> {
+function newestCachedTs(db: Database, symbol: string, timeframe: LiveTimeframe): number | null {
   const row = db
     .prepare("SELECT MAX(timestamp) AS m FROM candles WHERE symbol = ? AND timeframe = ?")
     .get(symbol, timeframe) as { m: number | null };
-  // Empty cache: nothing to anchor on — deep backfill is get_candles' job.
-  if (row.m === null) return;
-  const cacheMax = row.m;
-
-  const config = getInstrumentConfig(symbol);
-  const calendar = loadCalendar(db, config.session.name);
-  let anchorDay = sessionDayContaining(now, config.session, calendar);
-  if (!anchorDay) {
-    const days = sessionDaysOverlapping(
-      now - HEAL_MAX_WINDOW_SECS[timeframe],
-      now,
-      config.session,
-      calendar,
-    );
-    if (days.length === 0) return;
-    anchorDay = days[days.length - 1];
-  }
-
-  let latestExpected: number | null = null;
-  for (const ts of expectedRawGrid(anchorDay, timeframe, config.session, calendar)) {
-    if (ts <= now && (latestExpected === null || ts > latestExpected)) latestExpected = ts;
-  }
-  if (latestExpected === null || latestExpected <= cacheMax) return;
-
-  // +one bar-width so latestExpected itself is included (strict-exclusive
-  // bounds would drop the single-adjacent-bar case).
-  const missing = missingStampsBetween(
-    db,
-    symbol,
-    timeframe,
-    cacheMax,
-    latestExpected + TF_SECS[timeframe],
-  );
-  if (missing.length === 0) return;
-  const res = await healer.heal({
-    symbol,
-    timeframe,
-    fromTs: missing[0],
-    toTs: missing[missing.length - 1],
-  });
-  if (!res.requested) {
-    console.error(`[live-feed] catch-up heal declined: ${res.reason}`);
-  }
+  return row.m;
 }
 
 let runtime: LiveFeedRuntime | null = null;
@@ -306,6 +323,7 @@ export function startLiveFeedRuntime(): LiveFeedRuntime {
     isConnected: bridgeIsConnected,
   });
   onMessage("bar_close", (m) => runtime!.handleBarClose(m));
+  onMessage("bars_rebuilt", (m) => runtime!.handleBarsRebuilt(m));
   onMessage("subscribe_ack", (m) => runtime!.handleSubscribeAck(m));
   onMessage("position_sync", (m) => runtime!.handlePositionSync(m));
   onMessage("position_event", (m) => runtime!.handlePositionEvent(m));
@@ -316,7 +334,7 @@ export function startLiveFeedRuntime(): LiveFeedRuntime {
   });
   consumerHub.bind(
     {
-      ensure: (symbol, tf, source) => runtime!.registry.ensure(symbol, tf, source),
+      ensure: (symbol, tf, source) => runtime!.ensure(symbol, tf, source),
       release: (symbol, tf, source) => runtime!.registry.release(symbol, tf, source),
       releaseAllForSource: (source) => runtime!.registry.releaseAllForSource(source),
       list: () => runtime!.registry.list(),

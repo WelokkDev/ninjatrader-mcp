@@ -152,8 +152,10 @@ Live timeframes are `1s`, `5s`, `15s`, `5m` and `15m`. Order types are
 - **Bar timestamps are the bar's close time** (NT8's convention). On `1s` to
   `15s`, a bar only exists if the bucket traded, so a quiet market means gaps,
   not an outage.
-- **Skip `backfill: true` bars.** They closed well before delivery, as catch-up
-  after a reconnect, and acting on them means acting on stale prices.
+- **Skip `backfill: true` bars.** A newer bar had already closed when they were
+  sent (catch-up after a reconnect or a stall), and acting on them means acting
+  on stale prices. The newest bar is never tagged, however late it arrives;
+  check its age yourself if that matters to your strategy.
 - **Missed bars are not replayed over the socket.** The hub saves every bar to
   its SQLite cache (`data/candles.db`) *before* broadcasting it, and repairs gaps
   into that same cache. A bot on the same machine can use each `bar` message as

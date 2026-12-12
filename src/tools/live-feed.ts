@@ -64,7 +64,7 @@ export function createSubscribeLiveBarsHandler(deps: LiveFeedToolsDeps) {
   }): Promise<ToolResult> => {
     const runtime = deps.runtime();
     if (!runtime) return errorResult(NOT_STARTED, { ok: false });
-    const res = await runtime.registry.ensure(symbol, timeframe, deps.source);
+    const res = await runtime.ensure(symbol, timeframe, deps.source);
     const view = {
       ok: res.ok,
       symbol,
@@ -141,6 +141,7 @@ export function createLiveFeedStatusHandler(deps: LiveFeedToolsDeps) {
         outOfOrderCount: rec?.outOfOrderCount ?? 0,
         gapCount: rec?.gapCount ?? 0,
         lastGapAt: rec?.lastGapAt ?? null,
+        lastGapCause: rec?.lastGapCause ?? null,
         seqJumps: rec?.seqJumps ?? 0,
       };
     });
@@ -193,7 +194,7 @@ export function registerUnsubscribeLiveBars(
 export function registerLiveFeedStatus(server: McpServer): void {
   server.tool(
     "live_feed_status",
-    "Health of the live feeds. Bars: per-subscription truth (acked by NT8, resolved contract, the cache's front contract for today's session and offFront:true when the two differ — the stream's bars are then stored but NOT served, so rebind by unsubscribing and resubscribing; last seq/timestamp, lag, bars received, duplicate/out-of-order/gap counters, last error), plus contractNotes for any contract dispute recorded today plus bridge connection state, connected /feed consumer count, and heals in flight. gapCount > 0 with healsInFlight 0 means a gap was detected and repaired, OR exceeded the heal window (check get_candles for that range), OR — on the sparse TFs (1s/5s/1m) — was deliberately never healed because the longest contiguous run of missing buckets fell under that TF's floor: NT8 emits no bar for a tickless bucket, so a short quiet stretch is counted as a gap for visibility but is not an outage. Expect a non-zero, slowly-climbing gapCount to be NORMAL on 1s/5s, and on 1m for thinner contracts. Positions: the live position feed's health (desired vs NT8-acked, accounts tracked, open positions/trades, event/sync counters, seq gaps, last event/sync times, last error).",
+    "Health of the live feeds. Bars: per-subscription truth (acked by NT8, resolved contract, the cache's front contract for today's session and offFront:true when the two differ — the stream's bars are then stored but NOT served, so rebind by unsubscribing and resubscribing; last seq/timestamp, lag, bars received, duplicate/out-of-order/gap counters, last error), plus contractNotes for any contract dispute recorded today plus bridge connection state, connected /feed consumer count, and heals in flight. gapCount counts evidence that bars were lost, never a quiet market (NT8 sends no bar for a bucket without trades); lastGapCause names it: seq_jump (bars dropped between NT8 and the server), bridge_reconnect, or feed_reconnect/rollover (NT8 rebuilt the stream). Each one asks NT8 once for the bars from the last one received to now (up to 30 min back at 1s, longer on wider timeframes; get_candles fills anything older). Positions: the live position feed's health (desired vs NT8-acked, accounts tracked, open positions/trades, event/sync counters, seq gaps, last event/sync times, last error).",
     {},
     createLiveFeedStatusHandler(defaultDeps(STDIO_SESSION)),
   );

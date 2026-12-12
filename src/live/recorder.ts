@@ -4,15 +4,9 @@ import type { Database } from "better-sqlite3";
 import defaultDb from "../db/connection.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
 import { loadCalendar } from "../core/sessions/calendar.js";
-import {
-  sessionDayContaining,
-  sessionDaysOverlapping,
-} from "../core/sessions/session-day.js";
-import { expectedRawGrid } from "../core/cache/purge.js";
-import type { Timeframe } from "../core/types.js";
+import { sessionDayContaining } from "../core/sessions/session-day.js";
 import type { BarCloseMessage } from "../bridge/protocol.js";
 import type { LiveTimeframe } from "./registry.js";
-import { GAP_MIN_SPAN_SECS, TF_SECS } from "./heal.js";
 
 export interface RecordedBar {
   receivedAtMs: number;
@@ -29,11 +23,14 @@ export interface RecordedBar {
   backfill?: boolean;
 }
 
-export interface DetectedGap {
+// Evidence that bars were lost. A quiet market is never one: NT8 sends no bar
+// for a bucket without trades.
+export type LossCause = "seq_jump" | "bridge_reconnect" | "feed_reconnect" | "rollover";
+
+export interface SeqJump {
   symbol: string;
   timeframe: LiveTimeframe;
-  fromTs: number; // first missing grid stamp (inclusive)
-  toTs: number;   // last missing grid stamp (inclusive)
+  sinceTs: number; // the last bar received before the jump
 }
 
 export interface LiveStreamStatus {
@@ -46,6 +43,7 @@ export interface LiveStreamStatus {
   outOfOrderCount: number;
   gapCount: number;
   lastGapAt: number | null; // unix seconds of detection
+  lastGapCause: LossCause | null;
   seqJumps: number;
 }
 
@@ -54,7 +52,7 @@ export interface RecorderDeps {
   dir?: string;
   ringCapacity?: number;
   nowMs?: () => number;
-  onGap?: (gap: DetectedGap) => void;
+  onSeqJump?: (jump: SeqJump) => void;
 }
 
 interface StreamState extends LiveStreamStatus {
@@ -63,56 +61,15 @@ interface StreamState extends LiveStreamStatus {
 }
 
 /**
- * Expected raw-grid stamps strictly between `prev` and `cur`, across every
- * session-day the window overlaps — weekends/maintenance contribute nothing.
- * Shared by gap detection and the hello catch-up.
- */
-export function missingStampsBetween(
-  db: Database,
-  symbol: string,
-  timeframe: Exclude<Timeframe, "1d">,
-  prev: number,
-  cur: number,
-): number[] {
-  const config = getInstrumentConfig(symbol);
-  const calendar = loadCalendar(db, config.session.name);
-  const missing: number[] = [];
-  for (const day of sessionDaysOverlapping(prev, cur, config.session, calendar)) {
-    for (const ts of expectedRawGrid(day, timeframe, config.session, calendar)) {
-      if (ts > prev && ts < cur) missing.push(ts);
-    }
-  }
-  return missing.sort((a, b) => a - b);
-}
-
-/**
- * Longest run of CONSECUTIVE grid stamps in `missing`, in seconds (0 if
- * empty or period unknown). Deliberately not first-to-last extent: session
- * breaks contribute no stamps, so tickless buckets either side of a weekend
- * would otherwise measure as one ~176,000s span instead of the few seconds
- * actually missing.
- */
-export function longestMissingRunSecs(missing: number[], periodSecs: number): number {
-  if (missing.length === 0 || periodSecs <= 0) return 0;
-  let longest = periodSecs;
-  let run = periodSecs;
-  for (let i = 1; i < missing.length; i++) {
-    run = missing[i] - missing[i - 1] === periodSecs ? run + periodSecs : periodSecs;
-    if (run > longest) longest = run;
-  }
-  return longest;
-}
-
-/**
- * Per-stream live-feed diagnostics: rings, dup/seq counters, session-aware
- * gap detection, JSONL named by session-day.
+ * Per-stream live-feed diagnostics: rings, dup/seq counters, loss counts,
+ * JSONL named by session-day.
  */
 export class LiveBarRecorder {
   private readonly db: Database;
   private readonly dir: string;
   private readonly cap: number;
   private readonly nowMs: () => number;
-  private readonly onGap?: (gap: DetectedGap) => void;
+  private readonly onSeqJump?: (jump: SeqJump) => void;
   private readonly streams = new Map<string, StreamState>();
   private dirReady = false;
 
@@ -121,18 +78,32 @@ export class LiveBarRecorder {
     this.dir = deps.dir ?? join(process.cwd(), "data", "diagnostics");
     this.cap = deps.ringCapacity ?? 500;
     this.nowMs = deps.nowMs ?? ((): number => Date.now());
-    this.onGap = deps.onGap;
+    this.onSeqJump = deps.onSeqJump;
   }
 
   record(msg: BarCloseMessage): void {
     try {
       const c = msg.candle;
       const receivedAtMs = this.nowMs();
-      const key = `${msg.symbol}:${msg.timeframe}`;
-      const state = this.streams.get(key) ?? this.freshState(msg.symbol, msg.timeframe);
-      this.streams.set(key, state);
+      const state = this.stateFor(msg.symbol, msg.timeframe);
 
       const prevTs = state.lastReceivedTs;
+
+      // Ahead of the skips below: a skipped bar still used its seq.
+      if (typeof msg.seq === "number") {
+        const jumped = state.lastSeq !== null && msg.seq > state.lastSeq + 1;
+        state.lastSeq = msg.seq;
+        if (jumped && prevTs !== null) {
+          state.seqJumps++;
+          this.countLoss(state, "seq_jump");
+          this.notifySeqJump({
+            symbol: msg.symbol,
+            timeframe: msg.timeframe as LiveTimeframe,
+            sinceTs: prevTs,
+          });
+        }
+      }
+
       if (prevTs !== null && c.timestamp === prevTs) {
         state.dupCount++;
         return;
@@ -140,16 +111,6 @@ export class LiveBarRecorder {
       if (prevTs !== null && c.timestamp < prevTs) {
         state.outOfOrderCount++;
         return;
-      }
-
-      if (typeof msg.seq === "number") {
-        if (state.lastSeq !== null && msg.seq > state.lastSeq + 1) state.seqJumps++;
-        state.lastSeq = msg.seq;
-      }
-
-      // Gap check only for live (non-backfill) bars with a prior cursor.
-      if (prevTs !== null && !msg.backfill) {
-        this.detectGap(msg.symbol, msg.timeframe, prevTs, c.timestamp, state);
       }
 
       const bar: RecordedBar = {
@@ -180,6 +141,20 @@ export class LiveBarRecorder {
     }
   }
 
+  /** Counts a loss the recorder cannot see itself (reconnects, NT8 rebuilds). */
+  noteLoss(symbol: string, timeframe: string, cause: LossCause): void {
+    this.countLoss(this.stateFor(symbol, timeframe), cause);
+  }
+
+  // A reconnect is itself the evidence, so the first seq after it is a new baseline.
+  resetSeq(): void {
+    for (const state of this.streams.values()) state.lastSeq = null;
+  }
+
+  lastReceivedTs(symbol: string, timeframe: string): number | null {
+    return this.streams.get(`${symbol}:${timeframe}`)?.lastReceivedTs ?? null;
+  }
+
   recent(filter: { symbol?: string; timeframe?: string; limit?: number } = {}): RecordedBar[] {
     const limit = Math.max(1, Math.min(filter.limit ?? 20, this.cap));
     const bars: RecordedBar[] = [];
@@ -203,50 +178,34 @@ export class LiveBarRecorder {
       outOfOrderCount: s.outOfOrderCount,
       gapCount: s.gapCount,
       lastGapAt: s.lastGapAt,
+      lastGapCause: s.lastGapCause,
       seqJumps: s.seqJumps,
     }));
   }
 
-  private detectGap(
-    symbol: string,
-    timeframe: string,
-    prevTs: number,
-    curTs: number,
-    state: StreamState,
-  ): void {
-    let missing: number[];
-    try {
-      missing = missingStampsBetween(
-        this.db,
-        symbol,
-        timeframe as Exclude<Timeframe, "1d">,
-        prevTs,
-        curTs,
-      );
-    } catch {
-      // Unknown symbol/template — diagnostics keep flowing without session math.
-      return;
-    }
-    if (missing.length === 0) return;
-    // A no-tick lull on a sparse TF isn't a gap (GAP_MIN_SPAN_SECS) — still
-    // counted, but healed only if the longest contiguous run clears the floor.
-    const tf = timeframe as LiveTimeframe;
-    const floor = GAP_MIN_SPAN_SECS[tf] ?? 0;
+  private countLoss(state: StreamState, cause: LossCause): void {
     state.gapCount++;
     state.lastGapAt = Math.floor(this.nowMs() / 1000);
-    if (floor > 0 && longestMissingRunSecs(missing, TF_SECS[tf] ?? 0) < floor) return;
-    if (this.onGap) {
-      try {
-        this.onGap({
-          symbol,
-          timeframe: timeframe as LiveTimeframe,
-          fromTs: missing[0],
-          toTs: missing[missing.length - 1],
-        });
-      } catch (err) {
-        console.error("[live-recorder] onGap handler error:", err);
-      }
+    state.lastGapCause = cause;
+  }
+
+  private notifySeqJump(jump: SeqJump): void {
+    if (!this.onSeqJump) return;
+    try {
+      this.onSeqJump(jump);
+    } catch (err) {
+      console.error("[live-recorder] onSeqJump handler error:", err);
     }
+  }
+
+  private stateFor(symbol: string, timeframe: string): StreamState {
+    const key = `${symbol}:${timeframe}`;
+    let state = this.streams.get(key);
+    if (!state) {
+      state = this.freshState(symbol, timeframe);
+      this.streams.set(key, state);
+    }
+    return state;
   }
 
   private appendJsonl(bar: RecordedBar): void {
@@ -289,6 +248,7 @@ export class LiveBarRecorder {
       outOfOrderCount: 0,
       gapCount: 0,
       lastGapAt: null,
+      lastGapCause: null,
       seqJumps: 0,
       ring: [],
       lastSeq: null,

@@ -19,8 +19,8 @@ Wire protocol (JSON text frames):
         "candle": {"timestamp": ..., "open": ..., ...}, "backfill": false,
         "receivedAtMs": ...}
 
-Bars marked "backfill": true closed well before delivery (catch-up after a
-reconnect) — an act-on-close strategy must skip them.
+Bars marked "backfill": true are catch-up: a newer bar had already closed when
+they were sent. An act-on-close strategy must skip them.
 """
 
 import asyncio

@@ -147,7 +147,20 @@ describe("live_feed_status", () => {
       lastSeq: 4,
       barsReceived: 1,
       gapCount: 0,
+      lastGapCause: null,
     });
+  });
+
+  it("counts a loss and names its cause", async () => {
+    const runtime = makeRuntime();
+    await createSubscribeLiveBarsHandler(makeDeps(runtime))({ symbol: "NQ", timeframe: "5m" });
+    runtime.handleBarsRebuilt({
+      v: 1, type: "bars_rebuilt", symbol: "NQ", timeframe: "5m",
+      contract: "NQ 09-26", reason: "feed_reconnect", seedLastTs: NOW - 300,
+    });
+    const out = parse(await createLiveFeedStatusHandler(makeDeps(runtime))({}));
+    const subs = out.subscriptions as Array<Record<string, unknown>>;
+    expect(subs[0]).toMatchObject({ gapCount: 1, lastGapCause: "feed_reconnect", lastGapAt: NOW });
   });
 
   it("reports an empty-but-valid shape with no runtime", async () => {

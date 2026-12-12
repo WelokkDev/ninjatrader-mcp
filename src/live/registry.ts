@@ -5,6 +5,7 @@ import { tradingHoursFields } from "../core/sessions/nt8-hours.js";
 import type { SessionTemplate } from "../core/sessions/types.js";
 import type {
   BarCloseMessage,
+  BarsRebuiltMessage,
   SubscribeAckMessage,
 } from "../bridge/protocol.js";
 
@@ -297,6 +298,22 @@ export class LiveSubscriptionRegistry {
     entry.contract = msg.contract ?? entry.contract;
     entry.ackedAt = this.now();
     entry.lastError = null;
+  }
+
+  /** False when the stream is not subscribed here. */
+  noteRebuilt(msg: BarsRebuiltMessage): boolean {
+    const entry = this.subs.get(key(msg.symbol, msg.timeframe));
+    if (!entry) return false;
+    if (msg.error) {
+      entry.acked = false;
+      entry.lastError = `NT8 dropped the stream after a ${msg.reason}: ${msg.error}`;
+    } else {
+      entry.acked = true;
+      entry.contract = msg.contract ?? entry.contract;
+      entry.ackedAt = this.now();
+      entry.lastError = null;
+    }
+    return true;
   }
 
   list(): LiveSubState[] {
