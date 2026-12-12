@@ -9,11 +9,9 @@ import { readStream } from "./reader.js";
 import type { StreamName } from "./source.js";
 import type { TakeFile } from "./writer.js";
 
-export const CHECKS_VERSION = 1;
+export const CHECKS_VERSION = 2;
 
 export const THRESHOLDS = {
-  spanEdgeSecs: 60,
-  maxGapSecs: { prints: 300, bid: 60, ask: 60 } as Record<StreamName, number>,
   sideKnownMin: 0.999,
   atBidMin: 0.25,
   atBidMax: 0.75,
@@ -59,6 +57,9 @@ export interface StreamFacts {
   firstTs: string | null;
   lastTs: string | null;
   inSessionRows: number;
+  /** Null when no row falls inside the session. */
+  firstAfterOpenSecs: number | null;
+  lastBeforeCloseSecs: number | null;
   longestGaps: Gap[];
   rowsPerHour: { hour: number; rows: number }[];
   mostRowsOnOneTs: { ts: string; rows: number } | null;
@@ -119,7 +120,7 @@ async function streamFacts(
   engine: Engine,
   table: string,
   span: { from: number; to: number } | null,
-): Promise<StreamFacts & { backwards: number; maxGapSecs: number | null; firstIn: string | null; lastIn: string | null }> {
+): Promise<StreamFacts & { backwards: number }> {
   const inWhere = span ? `ts >= ${BigInt(span.from) * 10_000_000n} AND ts < ${BigInt(span.to) * 10_000_000n}` : "false";
   const [s] = await rows(
     engine.con,
@@ -147,19 +148,20 @@ async function streamFacts(
     engine.con,
     `SELECT ts::VARCHAR AS ts, count(*)::BIGINT AS n FROM ${table} GROUP BY ts ORDER BY n DESC, ts LIMIT 1`,
   );
+  const firstIn = (ins.first_in as string | null) ?? null;
+  const lastIn = (ins.last_in as string | null) ?? null;
   return {
     rows: n(s.n),
     contracts: String(s.contracts),
     firstTs: (s.first_ts as string | null) ?? null,
     lastTs: (s.last_ts as string | null) ?? null,
     inSessionRows: n(ins.n),
+    firstAfterOpenSecs: span && firstIn !== null ? Number(BigInt(firstIn) - BigInt(span.from) * 10_000_000n) / TS : null,
+    lastBeforeCloseSecs: span && lastIn !== null ? Number(BigInt(span.to) * 10_000_000n - BigInt(lastIn)) / TS : null,
     longestGaps: gaps.map((g) => ({ fromTs: String(g.from_ts), toTs: String(g.to_ts), secs: Number(g.secs) })),
     rowsPerHour: perHour.map((h) => ({ hour: n(h.hour), rows: n(h.n) })),
     mostRowsOnOneTs: most ? { ts: String(most.ts), rows: n(most.n) } : null,
     backwards: n(s.backwards),
-    maxGapSecs: gaps.length > 0 ? Number(gaps[0].secs) : null,
-    firstIn: (ins.first_in as string | null) ?? null,
-    lastIn: (ins.last_in as string | null) ?? null,
   };
 }
 
@@ -230,42 +232,27 @@ export async function computeChecks(engine: Engine, dir: string, take: TakeFile,
   for (const s of streams) await readStream(engine, streamFile(dir, s), s, `s_${s}`);
   const inSession = inSessionRange(take.session, ctx);
   const span = "closed" in inSession ? null : inSession;
-  const results: CheckResult[] = [];
+  const results: CheckResult[] = [
+    span
+      ? {
+          id: "calendar_open",
+          status: "pass",
+          detail: `session ${formatExchangeTime(span.from)} to ${formatExchangeTime(span.to)} ET`,
+        }
+      : { id: "calendar_open", status: "fail", detail: (inSession as { closed: string }).closed },
+  ];
   const facts: ChecksFile["facts"]["streams"] = {};
 
+  // How far rows sit from the open and close, and the longest silences, are facts:
+  // a quiet instrument is silent for minutes without losing data.
   for (const s of streams) {
-    const f = await streamFacts(engine, `s_${s}`, span);
-    const { backwards, maxGapSecs, firstIn, lastIn, ...kept } = f;
+    const { backwards, ...kept } = await streamFacts(engine, `s_${s}`, span);
     facts[s] = kept;
     results.push({
       id: `time_order.${s}`,
       status: backwards === 0 ? "pass" : "fail",
       detail: `${backwards} rows earlier than the row before`,
       values: { backwards },
-    });
-    if (!span) {
-      results.push({ id: `spans_session.${s}`, status: "fail", detail: (inSession as { closed: string }).closed });
-      results.push({ id: `no_long_gap.${s}`, status: "fail", detail: "no session on this date" });
-      continue;
-    }
-    const lateOpen = firstIn === null ? null : Number(BigInt(firstIn) - BigInt(span.from) * 10_000_000n) / TS;
-    const earlyEnd = lastIn === null ? null : Number(BigInt(span.to) * 10_000_000n - BigInt(lastIn)) / TS;
-    const edge = THRESHOLDS.spanEdgeSecs;
-    results.push({
-      id: `spans_session.${s}`,
-      status: lateOpen !== null && earlyEnd !== null && lateOpen <= edge && earlyEnd <= edge ? "pass" : "fail",
-      detail:
-        firstIn === null
-          ? "no row inside the session"
-          : `first ${fmtSecs(lateOpen!)}s after the open (${fmtTs(firstIn)}), last ${fmtSecs(earlyEnd!)}s before the close (${fmtTs(lastIn)}); limit ${edge}s`,
-      values: { firstAfterOpenSecs: lateOpen, lastBeforeCloseSecs: earlyEnd },
-    });
-    const limit = THRESHOLDS.maxGapSecs[s];
-    results.push({
-      id: `no_long_gap.${s}`,
-      status: maxGapSecs !== null && maxGapSecs <= limit ? "pass" : "fail",
-      detail: maxGapSecs === null ? "fewer than two rows inside the session" : `longest silence ${fmtSecs(maxGapSecs)}s; limit ${limit}s`,
-      values: { longestSecs: maxGapSecs },
     });
   }
 

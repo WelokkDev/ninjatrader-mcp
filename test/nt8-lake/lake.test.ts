@@ -4,6 +4,8 @@ import { hostname, uptime } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionCalendar } from "../../src/core/sessions/calendar.js";
+import { sessionDayRange } from "../../src/core/sessions/session-day.js";
+import { CHECKS_VERSION, type RefBar } from "../../src/nt8-lake/checks.js";
 import { openEngine } from "../../src/nt8-lake/engine.js";
 import { contractDir, identify, LOCK_FILE, sessionDir, streamFile, takeDir } from "../../src/nt8-lake/layout.js";
 import { dayState } from "../../src/nt8-lake/labels.js";
@@ -377,7 +379,7 @@ describe("tiers", () => {
     expect((await select(ctx, MNQ, "2026-10-28", 1)).tier).toBe("GOLD");
   });
 
-  it("passes a known early close, and waives every stream of a check by its bare name", async () => {
+  it("passes an early close the calendar knows or not, and measures the last row against the close it knows", async () => {
     const day = syntheticDay("2026-10-28");
     const early = et(2026, 10, 28, 13);
     const short: Streams = {
@@ -391,22 +393,36 @@ describe("tiers", () => {
     ]);
     const known = root();
     await ingest(context(known, { calendar, bars }), source(short));
-    expect(dayState(sessionDir(known, ID, "2026-10-28")).tier).toBe("CLEAN");
+    const knownState = dayState(sessionDir(known, ID, "2026-10-28"));
+    expect(knownState.tier).toBe("CLEAN");
+    expect(knownState.checks!.facts.streams.bid!.lastBeforeCloseSecs).toBe(30);
 
     const r = root();
-    const ctx = context(r, { bars });
-    await ingest(ctx, source(short));
+    await ingest(context(r, { bars }), source(short));
     const st = dayState(sessionDir(r, ID, "2026-10-28"));
-    expect(st.failing.map((f) => f.id)).toEqual(["spans_session.prints", "spans_session.bid", "spans_session.ask"]);
-    expect((await gold(ctx, MNQ, "2026-10-28", "early close", ["spans_session"])).tier).toBe("GOLD");
+    expect(st.tier).toBe("CLEAN");
+    expect(st.checks!.facts.streams.bid!.lastBeforeCloseSecs).toBe(4 * 3600 + 30);
   });
 
-  it("fails spans_session on a date the calendar calls closed", async () => {
+  it("waives every stream of a check by its bare name", async () => {
+    const day = syntheticDay("2026-10-28");
+    for (const s of ["prints", "bid", "ask"] as const) day[s][12] = { ...day[s][12], ts: day[s][12].ts! - ts(100) };
+    const r = root();
+    const ctx = context(r, { bars: barsOf(day.prints, cutOf("2026-10-28")) });
+    await ingest(ctx, source(day));
+    const st = dayState(sessionDir(r, ID, "2026-10-28"));
+    expect(st.failing.map((f) => f.id)).toEqual(["time_order.prints", "time_order.bid", "time_order.ask"]);
+    expect((await gold(ctx, MNQ, "2026-10-28", "reviewed", ["time_order"])).tier).toBe("GOLD");
+  });
+
+  it("fails calendar_open on a date the calendar calls closed", async () => {
     const r = root();
     const calendar: SessionCalendar = new Map([["2026-10-28", { date: "2026-10-28", kind: "closed", source: "manual" }]]);
     await ingest(context(r, { calendar }), source(syntheticDay("2026-10-28")));
-    const res = dayState(sessionDir(r, ID, "2026-10-28")).results.find((x) => x.id === "spans_session.prints")!;
-    expect(res).toMatchObject({ status: "fail", detail: expect.stringMatching(/market holiday/) });
+    const st = dayState(sessionDir(r, ID, "2026-10-28"));
+    expect(st.tier).toBe("RAW");
+    expect(st.results.find((x) => x.id === "calendar_open")).toMatchObject({ status: "fail", detail: expect.stringMatching(/market holiday/) });
+    expect(st.checks!.facts.streams.prints).toMatchObject({ firstAfterOpenSecs: null, lastBeforeCloseSecs: null, longestGaps: [] });
   });
 });
 
@@ -435,6 +451,38 @@ describe("1s reference", () => {
   });
 });
 
+describe("recheck", () => {
+  it("regrades a day stored by an older checks version from its own files", async () => {
+    const r = root();
+    const day = syntheticDay("2026-10-28");
+    const cut = cutOf("2026-10-28");
+    const bars = barsOf(day.prints, cut);
+    await ingest(context(r, { bars }), source(day));
+    const dir = takeDir(r, ID, "2026-10-28", 1);
+    const file = path.join(dir, "checks.json");
+    const v1 = JSON.parse(readFileSync(file, "utf-8"));
+    v1.checksVersion = 1;
+    v1.results.push({ id: "no_long_gap.prints", status: "fail", detail: "longest silence 391s; limit 300s" });
+    writeFileSync(file, JSON.stringify(v1));
+    expect(dayState(sessionDir(r, ID, "2026-10-28")).tier).toBe("RAW");
+    const takeJson = readFileSync(path.join(dir, "take.json"), "utf-8");
+
+    const asked: [string, number, number][] = [];
+    const referenceBars = async (c: string, from: number, to: number): Promise<RefBar[]> => {
+      asked.push([c, from, to]);
+      return bars.filter((b) => b.timestamp > from && b.timestamp <= to);
+    };
+    const lines = await recheck(context(r, { referenceBars }));
+    expect(lines).toEqual([{ contract: ID.contract, session: "2026-10-28", take: 1, failing: [], tierBefore: "RAW", tierAfter: "CLEAN" }]);
+    const now = JSON.parse(readFileSync(file, "utf-8"));
+    expect(now.checksVersion).toBe(CHECKS_VERSION);
+    expect(now.results.map((x: { id: string }) => x.id)).not.toContain("no_long_gap.prints");
+    expect(asked).toEqual([[MNQ, cut.from, cut.to]]);
+    expect(readFileSync(path.join(dir, "take.json"), "utf-8")).toBe(takeJson);
+    expect((await verify(context(r))).ok).toBe(true);
+  });
+});
+
 describe("checks on a whole synthetic day", () => {
   it("passes every check and records the facts", async () => {
     const r = root();
@@ -443,15 +491,10 @@ describe("checks on a whole synthetic day", () => {
     const sheet = show(context(r), MNQ, "2026-10-28");
     expect(sheet.state.tier).toBe("CLEAN");
     expect(sheet.state.results.map((x) => x.id)).toEqual([
+      "calendar_open",
       "time_order.prints",
-      "spans_session.prints",
-      "no_long_gap.prints",
       "time_order.bid",
-      "spans_session.bid",
-      "no_long_gap.bid",
       "time_order.ask",
-      "spans_session.ask",
-      "no_long_gap.ask",
       "stamped",
       "sizes_positive",
       "side_known",
@@ -463,6 +506,26 @@ describe("checks on a whole synthetic day", () => {
     const facts = sheet.state.checks!.facts;
     expect(facts.streams.prints!.longestGaps[0].secs).toBe(30);
     expect(facts.prints.atBid.rows + facts.prints.atAsk.rows).toBe(facts.streams.prints!.rows);
+  });
+
+  it("grades a quiet day CLEAN and keeps its late first print and long silence as facts", async () => {
+    const r = root();
+    const day = syntheticDay("2026-10-28");
+    const { startUnix: open } = sessionDayRange("2026-10-28", CME);
+    const lastBefore = ts(open + 3600, 5_000_000);
+    // Prints sit 0.5 s after each 30 s quote: none in the first 5 min, then 13 missing in a row.
+    day.prints = day.prints.filter((p) => {
+      const t = p.ts!;
+      return !(t >= ts(open) && t < ts(open + 300)) && !(t > lastBefore && t < lastBefore + ts(14 * 30));
+    });
+    await ingest(context(r, { bars: barsOf(day.prints, cutOf("2026-10-28")) }), source(day));
+    const st = dayState(sessionDir(r, ID, "2026-10-28"));
+    expect(st.tier).toBe("CLEAN");
+    const prints = st.checks!.facts.streams.prints!;
+    expect(prints.firstAfterOpenSecs).toBe(300.5);
+    expect(prints.lastBeforeCloseSecs).toBe(29.5);
+    expect(prints.longestGaps[0]).toMatchObject({ secs: 14 * 30, fromTs: String(lastBefore) });
+    expect(st.checks!.facts.streams.bid!.firstAfterOpenSecs).toBe(0);
   });
 
   it("fails quotes_match_stamps when the other side's stamp disagrees with the quote file", async () => {

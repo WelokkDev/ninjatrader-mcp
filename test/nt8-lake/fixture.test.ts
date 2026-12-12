@@ -1,9 +1,10 @@
 import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CHECKS_VERSION, checksPath, type ChecksFile } from "../../src/nt8-lake/checks.js";
 import { openEngine } from "../../src/nt8-lake/engine.js";
 import { identify, sessionDir, streamFile, takeDir } from "../../src/nt8-lake/layout.js";
-import { ingest, verify } from "../../src/nt8-lake/ops.js";
+import { ingest, recheck, verify } from "../../src/nt8-lake/ops.js";
 import { fingerprint, readStream } from "../../src/nt8-lake/reader.js";
 import { rowsSource, unattestedManifest, type FetchManifest, type Row, type StreamName } from "../../src/nt8-lake/source.js";
 import { context, cutOf, px, removeTmpRoots, tmpRoot, ts } from "./helpers.js";
@@ -101,5 +102,23 @@ describe("committed fixture take", () => {
     const rep = await verify(context(root));
     expect(rep.takes.map((t) => t.problems)).toEqual([[]]);
     expect(rep.ok).toBe(true);
+  });
+
+  it("rechecks to the current checks a take whose checks.json was written by checks v1", async () => {
+    const root = tmpRoot();
+    cpSync(path.join(FIXTURES, "ticks"), path.join(root, "ticks"), { recursive: true });
+    const file = checksPath(takeDir(root, ID, LABEL, 1));
+    const old = JSON.parse(readFileSync(file, "utf-8")) as ChecksFile;
+    expect(old.checksVersion).toBe(1);
+    const failing = (c: ChecksFile) => c.results.filter((r) => r.status !== "pass" && r.status !== "skipped").map((r) => r.id);
+
+    const lines = await recheck(context(root));
+    const now = JSON.parse(readFileSync(file, "utf-8")) as ChecksFile;
+    expect(now.checksVersion).toBe(CHECKS_VERSION);
+    expect(failing(now)).toEqual(failing(old).filter((id) => !/^(spans_session|no_long_gap)\./.test(id)));
+    expect(now.results.find((r) => r.id === "calendar_open")?.status).toBe("pass");
+    expect(now.facts.streams.prints).toMatchObject({ firstAfterOpenSecs: 0.016, lastBeforeCloseSecs: 0.0000001 });
+    expect(lines).toMatchObject([{ tierBefore: "RAW", tierAfter: "RAW" }]);
+    expect((await verify(context(root))).ok).toBe(true);
   });
 });

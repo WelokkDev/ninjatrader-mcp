@@ -129,6 +129,10 @@ async function run(ctx: LakeContext, argv: string[]): Promise<number> {
       for (const [s, f] of Object.entries(checks.facts.streams)) {
         console.log(`${s}: ${num(f!.rows)} rows, ${num(f!.contracts)} contracts, ${fmtTs(f!.firstTs)} to ${fmtTs(f!.lastTs)} ET; ${num(f!.inSessionRows)} in session`);
         if (f!.mostRowsOnOneTs) console.log(`  most rows on one timestamp: ${num(f!.mostRowsOnOneTs.rows)} at ${fmtTs(f!.mostRowsOnOneTs.ts)}`);
+        // Checks v1 files carry no edges.
+        if (f!.firstAfterOpenSecs != null && f!.lastBeforeCloseSecs != null) {
+          console.log(`  first row ${fmtSecs(f!.firstAfterOpenSecs)}s after the open, last ${fmtSecs(f!.lastBeforeCloseSecs)}s before the close`);
+        }
         console.log(`  longest gaps: ${f!.longestGaps.map((g) => `${fmtSecs(g.secs)}s from ${fmtTs(g.fromTs).slice(11)}`).join(", ") || "-"}`);
         console.log(`  rows per hour (ET): ${f!.rowsPerHour.map((h) => `${formatExchangeTime(h.hour).slice(11, 13)}h ${num(h.rows)}`).join(", ")}`);
       }
