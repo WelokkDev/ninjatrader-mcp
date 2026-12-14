@@ -1,7 +1,7 @@
 import type { Database } from "better-sqlite3";
 import type { SessionDay } from "../sessions/types.js";
 import type { Candle, Timeframe } from "../types.js";
-import type { SessionDayResolver } from "../sessions/session-day.js";
+import { dailyStampDay, type SessionDayResolver } from "../sessions/session-day.js";
 import { answeredWhole, AS_TRADED } from "./day-records.js";
 
 // Daily ("1d") is a RAW stream: NT8 builds one bar per session-day off the
@@ -47,12 +47,9 @@ export interface DailyNormalizeResult {
 }
 
 /**
- * Re-stamp daily bars onto their session-day close.
- *
- * The half-open (startUnix, endUnix] convention excludes a stamp landing
- * exactly on the session open, so an unresolved stamp gets one +1s probe
- * before being given up on. Anything still unresolved is a stamp outside every
- * session (a weekend/holiday midnight, say) and is the caller's to drop.
+ * Re-stamp daily bars onto their session-day close (dailyStampDay picks the
+ * day). A stamp outside every session (a weekend/holiday midnight, say) is
+ * unresolved and the caller's to drop.
  */
 export function normalizeDailyStamps(
   candles: readonly Candle[],
@@ -62,19 +59,17 @@ export function normalizeDailyStamps(
   const unresolved: Candle[] = [];
 
   for (const c of candles) {
-    let day = resolveDay(c.timestamp);
-    let convention: DailyStampConvention = "in_session";
-    if (day === null) {
-      // Exactly on the open boundary: belongs to the session it opens.
-      day = resolveDay(c.timestamp + 1);
-      if (day === null) {
-        unresolved.push(c);
-        continue;
-      }
-      convention = "session_open";
-    } else if (c.timestamp === day.endUnix) {
-      convention = "session_close";
+    const filed = dailyStampDay(c.timestamp, resolveDay);
+    if (filed === null) {
+      unresolved.push(c);
+      continue;
     }
+    const { day } = filed;
+    const convention: DailyStampConvention = filed.atOpen
+      ? "session_open"
+      : c.timestamp === day.endUnix
+        ? "session_close"
+        : "in_session";
     bars.push({
       candle: { ...c, timestamp: day.endUnix },
       day,
@@ -182,6 +177,37 @@ export function reconcileDailyAgainstIntraday(
   }
 
   return { day: day.label, against: null, mismatches: [] };
+}
+
+/**
+ * The same check, run when NT8 answers for intraday days whose 1d bar it has
+ * already answered for: get_candles fetches the 1d bar first, so the check in
+ * the 1d ingest finds no intraday answer yet.
+ */
+export function reconcileAnsweredIntraday(
+  db: Database,
+  symbol: string,
+  timeframe: Timeframe,
+  days: readonly SessionDay[],
+  nowUnix: number,
+): DailyReconcileResult[] {
+  if (!RECONCILE_TIMEFRAMES.includes(timeframe)) return [];
+  const daily = db.prepare(
+    `SELECT timestamp, open, high, low, close, volume, price_basis AS priceBasis FROM candles
+      WHERE symbol = ? AND timeframe = '1d' AND timestamp > ? AND timestamp <= ?
+      ORDER BY timestamp DESC LIMIT 1`,
+  );
+  const results: DailyReconcileResult[] = [];
+  for (const day of days) {
+    if (!answeredWhole(db, symbol, "1d", day)) continue;
+    const row = daily.get(symbol, day.startUnix, day.endUnix) as
+      | (Candle & { priceBasis: string | null })
+      | undefined;
+    if (row === undefined) continue;
+    const r = reconcileDailyAgainstIntraday(db, symbol, day, row, nowUnix, row.priceBasis);
+    if (r.against !== null) results.push(r);
+  }
+  return results;
 }
 
 /** One-line report for a reconciliation that found something. */

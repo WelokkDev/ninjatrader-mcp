@@ -178,7 +178,8 @@ describe("get_candles handler — cache hit path", () => {
     expect(result.content[0].text).toMatch(/NinjaTrader is not connected/);
   });
 
-  it("rejects unsupported symbols", async () => {
+  it("refuses a symbol NinjaTrader does not define, with its reason", async () => {
+    const asked: string[] = [];
     const handler = createGetCandlesHandler({
       db,
       isConnected: () => true,
@@ -188,6 +189,10 @@ describe("get_candles handler — cache hit path", () => {
       ingestCandles: () => {
         throw new Error("unreachable");
       },
+      ensureInstrument: async (symbol) => {
+        asked.push(symbol);
+        return { ok: false, error: `NinjaTrader has no futures instrument named "${symbol}"` };
+      },
     });
 
     const result = await handler({
@@ -196,7 +201,9 @@ describe("get_candles handler — cache hit path", () => {
       start: "2026-05-01",
       end: "2026-05-01",
     });
-    expect(result.content[0].text).toMatch(/Unsupported symbol/);
+    expect(asked).toEqual(["FOO"]);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text).error).toBe('NinjaTrader has no futures instrument named "FOO"');
   });
 
   it("rejects malformed dates", async () => {

@@ -16,6 +16,7 @@ import {
 import {
   describeReconcileMismatch,
   normalizeDailyStamps,
+  reconcileAnsweredIntraday,
   reconcileDailyAgainstIntraday,
   summarizeConventions,
   type DailyReconcileResult,
@@ -357,27 +358,12 @@ export function ingestCandles(
   // Re-stamping put each daily bar on a session-day; this proves it was the
   // RIGHT one. A bar filed against the wrong session cannot match that
   // session's own intraday open/high/low/close.
-  const dailyMismatches: DailyReconcileResult[] = [];
+  let dailyMismatches: DailyReconcileResult[] = [];
   if (timeframe === "1d") {
-    let checked = 0;
-    for (const b of normalizedDaily) {
-      const r = reconcileDailyAgainstIntraday(database, symbol, b.day, b.candle, nowUnix, priceBasis);
-      if (r.against === null) continue;
-      checked++;
-      if (r.mismatches.length > 0) dailyMismatches.push(r);
-    }
-    if (dailyMismatches.length > 0) {
-      const head = dailyMismatches.slice(0, 3).map(describeReconcileMismatch).join("; ");
-      const more = dailyMismatches.length > 3 ? ` …and ${dailyMismatches.length - 3} more` : "";
-      console.error(
-        `[ingest] 1d RECONCILE FAILED for ${symbol}: ${dailyMismatches.length}/${checked} day(s) disagree with their cached intraday bars — ${head}${more}. ` +
-          `Either the daily stream is filed against the wrong sessions (NT8 stamp convention) or a different contract, or NT8's intraday answer for those days is missing bars; get_candles flags the intraday side.`,
-      );
-    } else if (checked > 0) {
-      console.error(
-        `[ingest] 1d reconciled clean for ${symbol}: ${checked} day(s) match their cached intraday open/high/low`,
-      );
-    }
+    const results = normalizedDaily
+      .map((b) => reconcileDailyAgainstIntraday(database, symbol, b.day, b.candle, nowUnix, priceBasis))
+      .filter((r) => r.against !== null);
+    dailyMismatches = reportDailyReconcile(symbol, results, "1d answer");
   }
 
   return {
@@ -386,6 +372,27 @@ export function ingestCandles(
     aggregated,
     ...(dailyMismatches.length > 0 && { dailyMismatches }),
   };
+}
+
+function reportDailyReconcile(
+  symbol: string,
+  results: readonly DailyReconcileResult[],
+  trigger: string,
+): DailyReconcileResult[] {
+  const failed = results.filter((r) => r.mismatches.length > 0);
+  if (failed.length > 0) {
+    const head = failed.slice(0, 3).map(describeReconcileMismatch).join("; ");
+    const more = failed.length > 3 ? ` …and ${failed.length - 3} more` : "";
+    console.error(
+      `[ingest] 1d RECONCILE FAILED for ${symbol} (on the ${trigger}): ${failed.length}/${results.length} day(s) disagree with their cached intraday bars — ${head}${more}. ` +
+        `Either the daily stream is filed against the wrong sessions (NT8 stamp convention, or session-days that do not match NT8's trading hours) or a different contract, or NT8's intraday answer for those days is missing bars; get_candles flags the intraday side.`,
+    );
+  } else if (results.length > 0) {
+    console.error(
+      `[ingest] 1d reconciled clean for ${symbol} (on the ${trigger}): ${results.length} day(s) match their cached intraday open/high/low`,
+    );
+  }
+  return failed;
 }
 
 /**
@@ -497,18 +504,35 @@ function recordAnswer(
   // With no data provider connected NT8 answers from its local files alone, so
   // an empty day in that answer says nothing about the market.
   if ((msg.dataSource ?? "").trim() === "") return;
+  const answeredAt = Math.floor(Date.now() / 1000);
+  let labels: string[];
   try {
-    recordAnsweredDays(database, {
+    labels = recordAnsweredDays(database, {
       symbol: msg.symbol,
       timeframe: msg.timeframe as Timeframe,
       from,
       to,
-      answeredAt: Math.floor(Date.now() / 1000),
+      answeredAt,
       dataSource: msg.dataSource,
     });
   } catch (err) {
     const m = err instanceof Error ? err.message : String(err);
     console.error(`[ingest] day record for ${msg.symbol} ${msg.timeframe} not written: ${m}`);
+    return;
+  }
+  if (labels.length === 0 || msg.timeframe === "1d") return;
+  try {
+    const config = getInstrumentConfig(msg.symbol);
+    const calendar = loadCalendar(database, config.session.name);
+    const days = labels.map((label) => ({ label, ...sessionDayRange(label, config.session, calendar) }));
+    reportDailyReconcile(
+      msg.symbol,
+      reconcileAnsweredIntraday(database, msg.symbol, msg.timeframe as Timeframe, days, answeredAt),
+      `${msg.timeframe} answer`,
+    );
+  } catch (err) {
+    const m = err instanceof Error ? err.message : String(err);
+    console.error(`[ingest] 1d check for ${msg.symbol} ${msg.timeframe} not run: ${m}`);
   }
 }
 

@@ -3,6 +3,7 @@ import path from "path";
 import { mkdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { initializeSchema } from "./schema.js";
+import { useInstrumentStore } from "../core/instruments/catalog.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,5 +21,6 @@ db.pragma("journal_mode = WAL");
 db.pragma("busy_timeout = 5000");
 
 initializeSchema(db);
+useInstrumentStore(db);
 
 export default db;

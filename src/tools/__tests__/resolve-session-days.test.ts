@@ -268,10 +268,13 @@ describe("resolve_session_days input validation", () => {
     expect(await resolve(WED_1500_ET, { relative: "last-n-sessions" })).toMatch(/n/);
   });
 
-  it("rejects unsupported symbols", async () => {
-    const handler = harness(WED_1500_ET);
+  it("refuses a symbol NinjaTrader does not define, with its reason", async () => {
+    const handler = createResolveSessionDaysHandler({
+      now: () => WED_1500_ET,
+      ensureInstrument: async (symbol) => ({ ok: false, error: `NinjaTrader has no futures instrument named "${symbol}"` }),
+    });
     const res = await handler({ symbol: "ZZ", relative: "today" } as never);
     expect(res.isError).toBe(true);
-    expect(JSON.parse(res.content[0].text).error).toMatch(/Unsupported symbol/);
+    expect(JSON.parse(res.content[0].text).error).toMatch(/no futures instrument named "ZZ"/);
   });
 });

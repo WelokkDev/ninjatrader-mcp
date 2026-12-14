@@ -2,9 +2,11 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Database } from "better-sqlite3";
 import defaultDb from "../db/connection.js";
+import { ensureInstrument, type InstrumentReady } from "../bridge/instruments.js";
 import { SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES } from "../core/constants.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
 import { sessionDaysOverlapping } from "../core/sessions/session-day.js";
+import { hoursChangeNotice } from "../core/sessions/hours-changes.js";
 import {
   WEEKDAY_NAMES,
   addDaysToLabel,
@@ -58,6 +60,7 @@ export interface ResolveSessionDaysDeps {
   db?: Database;
   nt8HoursCheck?: (templateName: string) => Nt8HoursCheck | undefined;
   nt8CalendarDifferences?: (templateName: string) => readonly Nt8CalendarDifference[];
+  ensureInstrument?: (symbol: string) => Promise<InstrumentReady>;
 }
 
 interface SessionDayOut {
@@ -159,11 +162,8 @@ export function createResolveSessionDaysHandler(deps: ResolveSessionDaysDeps = {
     relative,
     n,
   }: ResolveSessionDaysArgs): Promise<ToolResult> => {
-    if (!SUPPORTED_SYMBOLS.includes(symbol)) {
-      return errorResult(
-        `Unsupported symbol: ${symbol}. Supported: ${SUPPORTED_SYMBOLS.join(", ")}`,
-      );
-    }
+    const ready = await (deps.ensureInstrument ?? ensureInstrument)(symbol);
+    if (!ready.ok) return errorResult(ready.error);
 
     const hasExplicit = start !== undefined || end !== undefined;
     const hasRelative = relative !== undefined;
@@ -308,6 +308,9 @@ export function createResolveSessionDaysHandler(deps: ResolveSessionDaysDeps = {
             (d) => d.date >= lo && d.date <= hi,
           );
 
+    const hoursChanged =
+      deps.db && days.length > 0 ? hoursChangeNotice(deps.db, symbol, template, days[0].endUnix) : undefined;
+
     return jsonResult({
       today,
       requested,
@@ -318,6 +321,7 @@ export function createResolveSessionDaysHandler(deps: ResolveSessionDaysDeps = {
       holidaysModeled: calendar.size > 0,
       ...(nt8Hours !== undefined && { nt8Hours }),
       ...(nt8Calendar.length > 0 && { nt8Calendar }),
+      ...(hoursChanged !== undefined && { hoursChanged }),
       barCountEstimate,
     });
   };

@@ -255,6 +255,18 @@ export const resolveInstrumentMessageSchema = reqMsg("resolve_instrument", {
 });
 export type ResolveInstrumentMessage = z.infer<typeof resolveInstrumentMessageSchema>;
 
+// NT8's own definition of a futures root (MasterInstrument). Sent when the AddOn
+// advertises INSTRUMENT_MASTER_CAP and NT8 has a futures master by that name.
+export const instrumentMasterSchema = z.object({
+  name: z.string(),
+  instrumentType: z.string(),
+  tickSize: z.number(),
+  pointValue: z.number(),
+  currency: z.string(),
+  tradingHours: z.string().nullable(),
+});
+export type InstrumentMaster = z.infer<typeof instrumentMasterSchema>;
+
 export const resolveInstrumentResultMessageSchema = reqMsg("resolve_instrument_result", {
   symbol: z.string(),
   contract: z.string().nullable(), // null: nothing resolved
@@ -262,6 +274,7 @@ export const resolveInstrumentResultMessageSchema = reqMsg("resolve_instrument_r
   attested: z.boolean(), // explicit name, or NT8's own rollover table — never a guess
   tradable: z.boolean(), // real and not past its last trading day
   rollovers: rolloversSchema,
+  master: instrumentMasterSchema.optional(),
 });
 export type ResolveInstrumentResultMessage = z.infer<typeof resolveInstrumentResultMessageSchema>;
 

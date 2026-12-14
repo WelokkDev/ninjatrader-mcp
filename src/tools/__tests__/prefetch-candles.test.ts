@@ -73,9 +73,15 @@ describe("prefetch_candles input validation", () => {
     expect(text(res)).toMatch(/resolve_session_days/);
   });
 
-  it("rejects unsupported symbols and inverted ranges", async () => {
-    const { handlers } = harness();
-    expect(text(await handlers.start({ symbol: "ZZ", timeframe: "15m", start: "2026-05-04", end: "2026-05-05" }))).toMatch(/Unsupported symbol/);
+  it("refuses a symbol NinjaTrader does not define, and inverted ranges", async () => {
+    const { manager, db } = harness();
+    const handlers = createPrefetchToolHandlers({
+      manager,
+      db,
+      ensureInstrument: async (symbol) =>
+        symbol === "NQ" ? { ok: true } : { ok: false, error: `NinjaTrader has no futures instrument named "${symbol}"` },
+    });
+    expect(text(await handlers.start({ symbol: "ZZ", timeframe: "15m", start: "2026-05-04", end: "2026-05-05" }))).toMatch(/no futures instrument named/);
     expect(text(await handlers.start({ symbol: "NQ", timeframe: "15m", start: "2026-05-05", end: "2026-05-04" }))).toMatch(/not before/);
   });
 

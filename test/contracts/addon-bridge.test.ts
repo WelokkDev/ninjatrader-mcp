@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { BARS_REBUILT_CAP, NT8_ZONE_CAP } from "../../src/bridge/caps.js";
-import { BARS_REBUILT_REASONS, INBOUND_SCHEMAS, OUTBOUND_SCHEMAS } from "../../src/bridge/protocol.js";
+import { BARS_REBUILT_CAP, INSTRUMENT_MASTER_CAP, NT8_ZONE_CAP } from "../../src/bridge/caps.js";
+import {
+  BARS_REBUILT_REASONS,
+  INBOUND_SCHEMAS,
+  instrumentMasterSchema,
+  OUTBOUND_SCHEMAS,
+} from "../../src/bridge/protocol.js";
 import { REGISTRY } from "../../src/core/sessions/registry.js";
 import { CME_US_INDEX_FUTURES_ETH } from "../../src/core/sessions/templates.js";
 import {
@@ -251,7 +256,14 @@ describe("constants", () => {
     expect([...cs.codeMatches(/QueueBarsRebuilt\(/, lockOpen, gate)]).toHaveLength(1);
   });
 
-  it.each(["connect_feed", NT8_ZONE_CAP, BARS_REBUILT_CAP])("the AddOn advertises %s in its caps", (cap) => {
+  it("resolve_instrument_result's master carries exactly the schema's keys", () => {
+    const m = /MasterFields\(MasterInstrument m\)[\s\S]*?new Dictionary<string, object>\s*\{([\s\S]*?)\};/.exec(cs.src);
+    expect(m, "MasterFields initializer not found").not.toBeNull();
+    const keys = [...m![1].matchAll(/\{\s*"(\w+)"/g)].map((k) => k[1]);
+    expect(sorted(keys)).toEqual(sorted(Object.keys(instrumentMasterSchema.shape)));
+  });
+
+  it.each(["connect_feed", NT8_ZONE_CAP, BARS_REBUILT_CAP, INSTRUMENT_MASTER_CAP])("the AddOn advertises %s in its caps", (cap) => {
     const m = /WriteCaps\s*=\s*new\[\]\s*\{([^}]*)\}/.exec(cs.src);
     expect(m, "WriteCaps initializer not found").not.toBeNull();
     expect([...m![1].matchAll(/"([\w.]+)"/g)].map((c) => c[1])).toContain(cap);

@@ -276,6 +276,16 @@ describe("answeredWhole", () => {
     expect(answeredWhole(db, "NQ", "1d", halfDay)).toBe(false);
   });
 
+  it("stops counting a 1d answer once the day's open moves: the bar is another session's", () => {
+    const db = memDb();
+    seed(db, "1d", [D1.endUnix]);
+    recordAnsweredDays(db, {
+      symbol: "NQ", timeframe: "1d", from: D1.startUnix, to: D1.endUnix, answeredAt: AFTER,
+    });
+    expect(answeredWhole(db, "NQ", "1d", D1)).toBe(true);
+    expect(answeredWhole(db, "NQ", "1d", { ...D1, startUnix: D1.startUnix + 3600 })).toBe(false);
+  });
+
   it("is false once the day's front contract has moved", () => {
     const db = memDb();
     const bars = fiveMinuteStamps(D1).map((timestamp) => ({

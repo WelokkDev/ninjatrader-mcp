@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Database } from "better-sqlite3";
 import defaultDb from "../db/connection.js";
+import { ensureInstrument, type InstrumentReady } from "../bridge/instruments.js";
 import { RAW_TIMEFRAMES, SUPPORTED_SYMBOLS } from "../core/constants.js";
 import type { RawTimeframe } from "../core/types.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
@@ -33,13 +34,13 @@ export interface PrefetchToolDeps {
   manager: PrefetchManager;
   db: Database;
   owner?: string;
+  ensureInstrument?: (symbol: string) => Promise<InstrumentReady>;
 }
 
 export function createPrefetchToolHandlers(deps: PrefetchToolDeps) {
   const start = async ({ symbol, timeframe, start, end, refetch }: PrefetchStartArgs): Promise<ToolResult> => {
-    if (!SUPPORTED_SYMBOLS.includes(symbol)) {
-      return errorResult(`Unsupported symbol: ${symbol}. Supported: ${SUPPORTED_SYMBOLS.join(", ")}`);
-    }
+    const ready = await (deps.ensureInstrument ?? ensureInstrument)(symbol);
+    if (!ready.ok) return errorResult(ready.error);
 
     const config = getInstrumentConfig(symbol);
     const calendar = loadCalendar(deps.db, config.session.name);

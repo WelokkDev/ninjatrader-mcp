@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { hostname, uptime } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { useInstrumentStore } from "../core/instruments/catalog.js";
 import { getTickSize } from "../core/instruments/tick-size.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
 import { sessionDaysOverlapping } from "../core/sessions/session-day.js";
@@ -49,13 +50,18 @@ export interface LakeContext {
   referenceBars: ReferenceBars;
 }
 
-export function defaultContext(): LakeContext & { close(): void } {
-  const cache = openCache();
+export function defaultContext(cacheFile?: string): LakeContext & { close(): void } {
+  const cache = openCache(cacheFile);
+  // This process never opens db/connection.ts, which is what attaches the store in the hub.
+  useInstrumentStore(cache);
   return {
     root: lakeRoot(),
     calendarFor: (name) => readCalendar(cache, name),
     referenceBars: cacheReferenceBars(cache),
-    close: () => cache?.close(),
+    close: () => {
+      useInstrumentStore(null);
+      cache?.close();
+    },
   };
 }
 

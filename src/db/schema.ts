@@ -186,6 +186,37 @@ export function initializeSchema(db: Database.Database): void {
       PRIMARY KEY (symbol, timeframe, session_day)
     );
 
+    -- Instruments learned from NT8's own definitions (core/instruments/catalog.ts).
+    -- template is the server's SessionTemplate as JSON, shared by every symbol
+    -- on those trading hours.
+    CREATE TABLE IF NOT EXISTS nt8_session_templates (
+      trading_hours TEXT    PRIMARY KEY,
+      template      TEXT    NOT NULL,
+      checked_at    INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS nt8_instruments (
+      symbol          TEXT    PRIMARY KEY,
+      instrument_type TEXT    NOT NULL,
+      tick_size       REAL    NOT NULL,
+      point_value     REAL    NOT NULL,
+      currency        TEXT    NOT NULL,
+      trading_hours   TEXT    NOT NULL,
+      learned_at      INTEGER NOT NULL,
+      checked_at      INTEGER NOT NULL
+    );
+
+    -- Each time NT8's hours behind a learned template changed (core/sessions/hours-changes.ts).
+    -- symbol is set when NT8 moved one symbol to other trading hours.
+    CREATE TABLE IF NOT EXISTS nt8_hours_changes (
+      id         INTEGER PRIMARY KEY,
+      template   TEXT    NOT NULL,
+      symbol     TEXT,
+      changed_at INTEGER NOT NULL,
+      before     TEXT    NOT NULL,
+      after      TEXT    NOT NULL
+    );
+
     -- Operator-desired live subscriptions (consumer interests are ephemeral).
     -- Replayed to the AddOn on startup and every hello.
     CREATE TABLE IF NOT EXISTS live_subscriptions (

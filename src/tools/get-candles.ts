@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Database } from "better-sqlite3";
 import defaultDb from "../db/connection.js";
+import { ensureInstrument, type InstrumentReady } from "../bridge/instruments.js";
 import { isRawTimeframe, SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES } from "../core/constants.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
 import {
@@ -10,6 +11,7 @@ import {
   sessionDaysOverlapping,
 } from "../core/sessions/session-day.js";
 import { loadCalendar } from "../core/sessions/calendar.js";
+import { hoursChangeNotice } from "../core/sessions/hours-changes.js";
 import type { SessionDay } from "../core/sessions/types.js";
 import type { Candle, Timeframe } from "../core/types.js";
 import {
@@ -69,6 +71,7 @@ export interface GetCandlesDeps {
     payload: Record<string, unknown>,
     timeoutMs?: number,
   ) => Promise<unknown>;
+  ensureInstrument?: (symbol: string) => Promise<InstrumentReady>;
 }
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -164,9 +167,8 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
     end,
     limit = 500,
   }: GetCandlesArgs): Promise<ToolResult> => {
-    if (!SUPPORTED_SYMBOLS.includes(symbol)) {
-      return errorResult(`Unsupported symbol: ${symbol}. Supported: ${SUPPORTED_SYMBOLS.join(", ")}`);
-    }
+    const ready = await (deps.ensureInstrument ?? ensureInstrument)(symbol);
+    if (!ready.ok) return errorResult(ready.error);
 
     if (!ISO_DATE_RE.test(start) || !ISO_DATE_RE.test(end)) {
       return errorResult("Invalid date format. Use YYYY-MM-DD.");
@@ -472,6 +474,11 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
       !truncated &&
       served.mixedDays.length === 0;
 
+    const hoursChanged =
+      requestedDays.length > 0
+        ? hoursChangeNotice(deps.db, symbol, config.session, requestedDays[0].endUnix)
+        : undefined;
+
     return jsonResult({
       symbol,
       timeframe,
@@ -488,6 +495,7 @@ export function createGetCandlesHandler(deps: GetCandlesDeps) {
       }),
       // Signals go ahead of the bars: a client that truncates keeps the head.
       ...(warning && { warning }),
+      ...(hoursChanged !== undefined && { trading_hours_changed: hoursChanged }),
       contracts: served.contracts,
       ...(contractNotes.length > 0 && { contract_notes: contractNotes }),
       validation,

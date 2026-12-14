@@ -71,9 +71,9 @@ describe("instrument registry", () => {
     expect(getInstrument("MNQ")).toEqual({ tickSize: 0.25, pointValue: 2 });
   });
 
-  it("throws on an unknown symbol, naming where to add it", () => {
+  it("throws on a symbol neither built in nor learned from NinjaTrader", () => {
     // Never fall back to a plausible guess.
-    expect(() => getInstrument("SPY")).toThrow(/src\/core\/instruments\/tick-size\.ts/);
+    expect(() => getInstrument("SPY")).toThrow(/not built in and NinjaTrader's definition of it has not been read/);
     expect(() => getTickSize("")).toThrow();
     expect(() => getPointValue("nq")).toThrow(); // case-sensitive, like the session registry
   });

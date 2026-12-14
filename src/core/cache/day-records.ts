@@ -149,7 +149,7 @@ export function answeredWhole(
   const row = db
     .prepare(
       `SELECT answered_at AS answeredAt, request_from AS requestFrom,
-              request_to AS requestTo, day_end AS dayEnd, contract
+              request_to AS requestTo, day_start AS dayStart, day_end AS dayEnd, contract
          FROM day_records WHERE symbol = ? AND timeframe = ? AND session_day = ?`,
     )
     .get(symbol, timeframe, day.label) as
@@ -157,6 +157,7 @@ export function answeredWhole(
         answeredAt: number | null;
         requestFrom: number | null;
         requestTo: number | null;
+        dayStart: number;
         dayEnd: number;
         contract: string;
       }
@@ -168,8 +169,9 @@ export function answeredWhole(
     row.requestFrom <= day.startUnix &&
     row.requestTo >= day.endUnix &&
     row.answeredAt >= day.endUnix + CLOSE_SETTLE_SECS &&
-    // A 1d bar is stamped at the day's close: an answer for another close left it outside the day.
-    (timeframe !== "1d" || row.dayEnd === day.endUnix) &&
+    // A 1d bar is one whole session: an answer for other bounds is another session's bar
+    // (another open), or left the bar outside the day (another close).
+    (timeframe !== "1d" || (row.dayStart === day.startUnix && row.dayEnd === day.endUnix)) &&
     row.contract === (frontContractFor(db, symbol, day.label)?.contract ?? UNATTESTED_CONTRACT)
   );
 }

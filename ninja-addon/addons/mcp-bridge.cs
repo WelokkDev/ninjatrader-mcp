@@ -462,7 +462,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 		{
 			"place_order", "place_oco", "cancel_order", "cancel_all", "flatten", "change_order",
 			"set_indicator_params", "request_ticks.v2", "connect_feed", "times.nt8_zone",
-			"subscribe_bars.v2",
+			"subscribe_bars.v2", "resolve_instrument.master",
 		};
 
 		private async Task SendHelloAsync(ClientWebSocket ws, CancellationToken ct)

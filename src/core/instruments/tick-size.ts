@@ -1,5 +1,7 @@
-// Per-instrument contract numbers. Same symbol set and same throw-on-unknown
-// contract as the session registry in ../sessions/registry.ts.
+import { instrumentOverride, learnedInstrument } from "./catalog.js";
+
+// Built-in contract numbers, the same symbol set as ../sessions/registry.ts.
+// They win over NinjaTrader's own; any other root's come from NT8 (catalog.ts).
 //
 // A wrong tickSize refuses on the first bar (prices land off the grid); a wrong
 // pointValue silently scales every dollar figure a run reports. That asymmetry
@@ -36,13 +38,13 @@ export const INSTRUMENTS: Record<string, Readonly<InstrumentSpec>> = {
 };
 
 export function getInstrument(symbol: string): Readonly<InstrumentSpec> {
-  const spec = INSTRUMENTS[symbol];
-  if (spec === undefined) {
-    throw new Error(
-      `No contract spec for symbol "${symbol}". Add it to src/core/instruments/tick-size.ts.`,
-    );
-  }
-  return spec;
+  const spec = instrumentOverride(symbol)?.spec ?? INSTRUMENTS[symbol];
+  if (spec !== undefined) return spec;
+  const learned = learnedInstrument(symbol);
+  if (learned !== undefined) return { tickSize: learned.tickSize, pointValue: learned.pointValue };
+  throw new Error(
+    `No contract spec for symbol "${symbol}": it is not built in and NinjaTrader's definition of it has not been read.`,
+  );
 }
 
 export function getTickSize(symbol: string): number {

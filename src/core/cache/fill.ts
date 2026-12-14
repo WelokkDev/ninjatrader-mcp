@@ -5,7 +5,7 @@ import type { SessionDay, SessionTemplate } from "../sessions/types.js";
 import { sessionDayRange, sessionDaysOverlapping } from "../sessions/session-day.js";
 import { tradingHoursFields } from "../sessions/nt8-hours.js";
 import { loadCalendar, type SessionCalendar } from "../sessions/calendar.js";
-import { getInstrumentConfig, REGISTRY } from "../sessions/registry.js";
+import { getInstrumentConfig, knownInstrumentConfigs } from "../sessions/registry.js";
 import {
   mismatchIsEmpty,
   sessionDaySource,
@@ -417,7 +417,7 @@ export function rederiveSessionDay(
       WHERE symbol = ? AND timeframe = '15m' AND timestamp > ? AND timestamp <= ? LIMIT 1`,
   );
   db.transaction(() => {
-    for (const [symbol, config] of Object.entries(REGISTRY)) {
+    for (const [symbol, config] of knownInstrumentConfigs()) {
       if (config.session.name !== template.name) continue;
       if (has15m.get(symbol, day.startUnix, day.endUnix) === undefined) continue;
       recomputeDerivedForSessionDay(db, symbol, day, config, calendar, nowUnix);

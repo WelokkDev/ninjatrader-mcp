@@ -14,7 +14,7 @@ import {
 } from "../bridge/contract-windows.js";
 import { isSimulatedFeed } from "../bridge/data-source.js";
 import { isInboundType, type TicksResponseMessage } from "../bridge/protocol.js";
-import { SUPPORTED_SYMBOLS } from "../core/constants.js";
+import { ensureInstrument, type InstrumentReady } from "../bridge/instruments.js";
 import type { SessionCalendar } from "../core/sessions/calendar.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
 import { NoSessionSpanError, sessionDayRange } from "../core/sessions/session-day.js";
@@ -73,6 +73,7 @@ export interface TickFetchDeps {
   cacheFront: (symbol: string, label: string) => string | null;
   runIngest: (folder: string) => Promise<LakeRun<IngestReport>>;
   runProbe: (folder: string) => Promise<LakeRun<ProbeReport>>;
+  ensureInstrument?: (symbol: string) => Promise<InstrumentReady>;
   freeBytes?: (dir: string) => number;
   nowMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -419,12 +420,15 @@ export class TickFetchManager {
           `would be loaded and then refused. Set NT8 to US Eastern (Tools → Options → General) to fetch ticks.`,
       };
     }
-    if (!SUPPORTED_SYMBOLS.includes(args.symbol)) {
-      return { error: `Unsupported symbol: ${args.symbol}. Supported: ${SUPPORTED_SYMBOLS.join(", ")}` };
-    }
     const id = this.nextId("tk");
+    // Claimed before the first await, so a call arriving during it is refused.
     this.busy = `tick job ${id}`;
     try {
+      const ready = await (this.deps.ensureInstrument ?? ensureInstrument)(args.symbol);
+      if (!ready.ok) {
+        this.busy = null;
+        return { error: ready.error };
+      }
       const template = getInstrumentConfig(args.symbol).session;
       const labels = sessionLabels(args.start, args.end, template);
       const override = args.contract !== undefined ? canonicalOf(args.contract, args.symbol) : null;

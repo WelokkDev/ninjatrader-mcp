@@ -2,14 +2,17 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { saveLearnedInstrument, useInstrumentStore } from "../../src/core/instruments/catalog.js";
+import { initializeSchema } from "../../src/db/schema.js";
 import type { SessionCalendar } from "../../src/core/sessions/calendar.js";
 import { sessionDayRange } from "../../src/core/sessions/session-day.js";
 import { CHECKS_VERSION, type RefBar } from "../../src/nt8-lake/checks.js";
 import { openEngine } from "../../src/nt8-lake/engine.js";
 import { contractDir, identify, LOCK_FILE, sessionDir, streamFile, takeDir } from "../../src/nt8-lake/layout.js";
 import { dayState } from "../../src/nt8-lake/labels.js";
-import { gold, ingest, recheck, select, show, status, ungold, verify, withLock } from "../../src/nt8-lake/ops.js";
+import { defaultContext, gold, ingest, recheck, select, show, status, ungold, verify, withLock } from "../../src/nt8-lake/ops.js";
 import { fingerprint, readFooter, readStream } from "../../src/nt8-lake/reader.js";
 import { cutsSpanning, proveWhole } from "../../src/nt8-lake/session-cut.js";
 import { rowsSource, unattestedManifest, type FetchManifest, type Row } from "../../src/nt8-lake/source.js";
@@ -575,5 +578,32 @@ describe("verify and status", () => {
       ["2026-12-28", "stored"],
     ]);
     expect(existsSync(contractDir(r, ID))).toBe(true);
+  });
+});
+
+describe("the lake script's own process", () => {
+  it("knows a symbol the hub learned from NinjaTrader, reading the cache read-only", () => {
+    const file = path.join(tmpRoot(), "candles.db");
+    const hub = new Database(file);
+    initializeSchema(hub);
+    useInstrumentStore(hub);
+    saveLearnedInstrument({
+      symbol: "ZN", instrumentType: "Future", tickSize: 0.015625, pointValue: 1000, currency: "UsDollar",
+      tradingHours: "CBOT Interest Rate ETH", learnedAt: 1, checkedAt: 1,
+      session: {
+        name: "nt8:CBOT Interest Rate ETH", nt8TradingHours: "CBOT Interest Rate ETH", timezone: "America/Chicago",
+        spans: [{ openWeekday: 0, openTime: "17:00", closeWeekday: 1, closeTime: "16:00" }],
+      },
+    });
+    hub.close();
+    useInstrumentStore(null);
+    expect(() => identify("ZN 03-27")).toThrow(/unknown symbol "ZN"/);
+
+    const ctx = defaultContext(file);
+    try {
+      expect(identify("ZN 03-27")).toEqual({ instrument: "ZN 03-27", symbol: "ZN", contract: "ZN_03-27" });
+    } finally {
+      ctx.close();
+    }
   });
 });

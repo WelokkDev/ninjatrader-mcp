@@ -732,3 +732,35 @@ describe("a broken setup stops the job", () => {
     ]);
   });
 });
+
+describe("the first tick fetch of a symbol, which waits on NinjaTrader for its definition", () => {
+  const day = { start: "2026-10-28", end: "2026-10-28" };
+
+  it("refuses a second job that arrives during that wait", async () => {
+    let learned!: () => void;
+    const waiting = new Promise<void>((resolve) => (learned = resolve));
+    const h = harness({}, { ensureInstrument: async () => waiting.then(() => ({ ok: true as const })) });
+    const first = h.manager.start({ symbol: "MNQ", ...day });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await h.manager.start({ symbol: "MNQ", ...day })).toEqual({
+      error: expect.stringMatching(/is still running; one tick fetch at a time/),
+    });
+    learned();
+    const started = await first;
+    if ("error" in started) throw new Error(started.error);
+    await h.manager.whenSettled(started.job.jobId);
+  });
+
+  it("frees the slot when the symbol cannot be learned", async () => {
+    const h = harness({}, {
+      ensureInstrument: async (symbol) =>
+        symbol === "MNQ" ? { ok: true } : { ok: false, error: `NinjaTrader has no futures instrument named "${symbol}"` },
+    });
+    expect(await h.manager.start({ symbol: "QQ", ...day })).toEqual({
+      error: 'NinjaTrader has no futures instrument named "QQ"',
+    });
+    expect(h.addon.calls).toEqual([]);
+    const { job } = await h.run(day);
+    expect(states(job.days)).toEqual([["2026-10-28", "stored"]]);
+  });
+});

@@ -64,7 +64,7 @@ function minutesOfClock(hhmm: string): number {
   return h * 60 + m;
 }
 
-function minutesOfHhmm(hhmm: number): number | null {
+export function minutesOfHhmm(hhmm: number): number | null {
   const h = Math.floor(hhmm / 100);
   const m = hhmm % 100;
   if (!Number.isInteger(hhmm) || hhmm < 0 || h > 24 || m > 59 || (h === 24 && m !== 0)) return null;

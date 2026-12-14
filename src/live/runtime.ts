@@ -7,6 +7,7 @@ import {
   request as bridgeRequest,
 } from "../bridge/index.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
+import { ensureInstrument, type InstrumentReady } from "../bridge/instruments.js";
 import { loadCalendar } from "../core/sessions/calendar.js";
 import { ensureCached } from "../core/cache/fill.js";
 import { isValidCandle } from "../bridge/ingest.js";
@@ -40,6 +41,7 @@ export interface LiveFeedRuntimeDeps {
   nowMs?: () => number;
   recorderDir?: string;
   onWarn?: (msg: string) => void;
+  ensureInstrument?: (symbol: string) => Promise<InstrumentReady>;
 }
 
 export interface LiveFeedRuntime {
@@ -70,11 +72,13 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
   const warn = deps.onWarn ?? ((m: string): void => console.error(m));
   const nowUnix = deps.nowUnix ?? ((): number => Math.floor(Date.now() / 1000));
 
+  const ensureKnown = deps.ensureInstrument ?? ensureInstrument;
   const registry = new LiveSubscriptionRegistry({
     db: deps.db,
     request: deps.request,
     isConnected: deps.isConnected,
     nowUnix: deps.nowUnix,
+    ensureInstrument: ensureKnown,
   });
   const healer = new GapHealer({
     request: deps.request,
@@ -246,7 +250,9 @@ export function createLiveFeedRuntime(deps: LiveFeedRuntimeDeps): LiveFeedRuntim
     toUnix: number,
   ): Promise<EnsureBarsSummary> => {
     try {
-      const config = getInstrumentConfig(symbol); // throws on unknown symbol
+      const ready = await ensureKnown(symbol);
+      if (!ready.ok) throw new Error(ready.error);
+      const config = getInstrumentConfig(symbol);
       const calendar = loadCalendar(deps.db, config.session.name);
       const res = await ensureCached(
         deps.db,

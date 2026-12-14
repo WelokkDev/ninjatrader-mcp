@@ -2,8 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { envSetting } from "../core/env-local.js";
 import { dataDir } from "../hub/config.js";
-import { REGISTRY } from "../core/sessions/registry.js";
-import { INSTRUMENTS } from "../core/instruments/tick-size.js";
+import { isKnownSymbol } from "../core/sessions/registry.js";
 import { RefusedError } from "./source.js";
 
 export const FORMAT = "ticks.v1";
@@ -32,8 +31,8 @@ export function identify(instrument: string): Identity {
   if (!TOKEN.test(symbol) || !TOKEN.test(contract)) {
     throw new RefusedError(`instrument "${instrument}" does not make a valid path token (${TOKEN})`);
   }
-  if (!(symbol in REGISTRY) || !(symbol in INSTRUMENTS)) {
-    throw new RefusedError(`unknown symbol "${symbol}": it must be in core/sessions/registry.ts and core/instruments/tick-size.ts`);
+  if (!isKnownSymbol(symbol)) {
+    throw new RefusedError(`unknown symbol "${symbol}": neither built in nor learned from NinjaTrader`);
   }
   return { instrument, symbol, contract };
 }

@@ -6,8 +6,8 @@ import type {
   Timeframe,
 } from "./types.js";
 
-// Single source of truth for which symbols the system supports: derived
-// from the session-config registry. Adding a symbol = adding a registry entry;
+// The built-in instruments. Any other futures root NT8 defines is learned on
+// first use (bridge/instruments.ts); knownSymbols() lists both.
 export const SUPPORTED_SYMBOLS: readonly string[] = Object.keys(REGISTRY);
 
 export const SUPPORTED_TIMEFRAMES: Timeframe[] = [

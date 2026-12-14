@@ -10,7 +10,10 @@ export const NT8_ZONE_CAP = "times.nt8_zone";
 /** Advertised once the AddOn sends bars_rebuilt when NT8 re-creates a live subscription. */
 export const BARS_REBUILT_CAP = "subscribe_bars.v2";
 
-const RECOMPILE =
+/** Advertised once resolve_instrument_result carries NT8's definition of the root (`master`). */
+export const INSTRUMENT_MASTER_CAP = "resolve_instrument.master";
+
+export const RECOMPILE =
   "recompile: copy every ninja-addon/addons/mcp-bridge*.cs into NT8 and press F5 in the NinjaScript Editor";
 
 // Windows ids. A regex on "Eastern" would also match Sydney and Cancun.

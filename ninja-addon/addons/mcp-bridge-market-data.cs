@@ -449,8 +449,35 @@ namespace NinjaTrader.NinjaScript.AddOns
 			};
 			var rollovers = r.Instrument != null ? RolloverWindows(r.Instrument) : null;
 			if (rollovers != null) payload["rollovers"] = rollovers;
+			var master = MasterFields(IsFullContractName(symbol)
+				? (r.Instrument != null ? r.Instrument.MasterInstrument : null)
+				: MasterFor(symbol));
+			if (master != null) payload["master"] = master;
 			SendFireAndForget(Json.Serialize(payload),
 				"resolve_instrument_result " + symbol + " → " + (contract ?? "<none>") + " (" + r.Source + ")");
+		}
+
+		// NT8's own definition of the root: the server learns instruments it does not build in from it.
+		private static Dictionary<string, object> MasterFields(MasterInstrument m)
+		{
+			if (m == null) return null;
+			try
+			{
+				return new Dictionary<string, object>
+				{
+					{ "name",           m.Name },
+					{ "instrumentType", m.InstrumentType.ToString() },
+					{ "tickSize",       m.TickSize },
+					{ "pointValue",     m.PointValue },
+					{ "currency",       m.Currency.ToString() },
+					{ "tradingHours",   m.TradingHours != null ? m.TradingHours.Name : null },
+				};
+			}
+			catch (Exception ex)
+			{
+				Log("resolve_instrument: master fields unreadable for '" + m.Name + "': " + ex.Message);
+				return null;
+			}
 		}
 
 		// Risk-reducing: a position left on a rolled-away contract must stay reachable.

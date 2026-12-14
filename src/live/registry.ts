@@ -1,6 +1,7 @@
 import type { Database } from "better-sqlite3";
 import { LIVE_TIMEFRAMES } from "../core/constants.js";
 import { getInstrumentConfig } from "../core/sessions/registry.js";
+import { ensureInstrument, type InstrumentReady } from "../bridge/instruments.js";
 import { tradingHoursFields } from "../core/sessions/nt8-hours.js";
 import type { SessionTemplate } from "../core/sessions/types.js";
 import type {
@@ -64,6 +65,7 @@ export interface RegistryDeps {
   ) => Promise<unknown>;
   isConnected: () => boolean;
   nowUnix?: () => number;
+  ensureInstrument?: (symbol: string) => Promise<InstrumentReady>;
 }
 
 interface SubEntry {
@@ -142,6 +144,8 @@ export class LiveSubscriptionRegistry {
     timeframe: LiveTimeframe,
     source: string,
   ): Promise<EnsureResult> {
+    const ready = await (this.deps.ensureInstrument ?? ensureInstrument)(symbol);
+    if (!ready.ok) return { ok: false, state: this.deadState(symbol, timeframe), error: ready.error };
     let template: SessionTemplate;
     try {
       template = getInstrumentConfig(symbol).session;

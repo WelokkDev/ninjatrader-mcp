@@ -246,6 +246,21 @@ function isInBreak(
 
 export type SessionDayResolver = (unixSec: number) => SessionDay | null;
 
+/**
+ * The session-day a daily bar's stamp files under: the one containing it, else
+ * the one it opens. A stamp on the boundary of back-to-back sessions is the
+ * earlier one's close, so it files there.
+ */
+export function dailyStampDay(
+  stamp: number,
+  resolveDay: SessionDayResolver,
+): { day: SessionDay; atOpen: boolean } | null {
+  const containing = resolveDay(stamp);
+  if (containing !== null) return { day: containing, atOpen: false };
+  const opening = resolveDay(stamp + 1);
+  return opening === null ? null : { day: opening, atOpen: true };
+}
+
 // One-entry-memo form of sessionDayContaining for per-bar loops (consecutive
 // bars almost always share a session-day). Sound because session-days are
 // disjoint per template+calendar; null results are never cached. Templates
