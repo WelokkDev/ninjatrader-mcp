@@ -132,21 +132,6 @@ export function initializeSchema(db: Database.Database): void {
 
     ${CONTRACT_SERVING_SQL}
 
-    CREATE TABLE IF NOT EXISTS draw_commands (
-      id         TEXT PRIMARY KEY,
-      action     TEXT    NOT NULL,
-      symbol     TEXT    NOT NULL,
-      proximal   REAL,
-      distal     REAL,
-      timeframe  TEXT,
-      zone_type  TEXT,
-      status     TEXT    NOT NULL DEFAULT 'pending',
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_draw_commands_status
-      ON draw_commands (status);
-
     -- Session-calendar exceptions per template. 'closed' = no session that
     -- date; 'modified' = non-template close_time/open_time (wall-clock
     -- HH:MM in the template tz). Times may be NULL on 'modified' rows —

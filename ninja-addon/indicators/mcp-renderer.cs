@@ -10,7 +10,7 @@ using NinjaTrader.NinjaScript.AddOns;
 using NinjaTrader.NinjaScript.DrawingTools;
 #endregion
 
-// Companion indicator for McpBridge. Drop this on any chart you want the AddOn to render zones on.
+// Companion indicator for McpBridge. Drop this on any chart you want the AddOn to draw on.
 // It registers its symbol with the AddOn, subscribes to draw/clear events,
 // and marshals rendering onto the NinjaScript thread via TriggerCustomEvent.
 namespace NinjaTrader.NinjaScript.Indicators
@@ -23,15 +23,14 @@ namespace NinjaTrader.NinjaScript.Indicators
 		private string symbolKey;
 		private bool   registered;
 
-		private enum RenderKind { Zone, Draw, Clear }
+		private enum RenderKind { Draw, Clear }
 
 		// One command in arrival order; exactly one payload field is set per Kind.
 		private sealed class RenderCommand
 		{
-			public RenderKind        Kind;
-			public DrawZoneCommand   Zone;   // Kind == Zone
-			public DrawCommand       Draw;   // Kind == Draw
-			public ClearZonesCommand Clear;  // Kind == Clear
+			public RenderKind           Kind;
+			public DrawCommand          Draw;   // Kind == Draw
+			public ClearDrawingsCommand Clear;  // Kind == Clear
 		}
 
 		// Single FIFO of all render commands: draws and clears must apply in arrival
@@ -44,7 +43,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 		{
 			if (State == State.SetDefaults)
 			{
-				Description                  = @"Renders zones pushed from the MCP bridge.";
+				Description                  = @"Renders drawings sent by the MCP bridge.";
 				Name                         = "McpBridgeRenderer";
 				Calculate                    = Calculate.OnPriceChange;
 				IsOverlay                    = true;
@@ -66,9 +65,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 					return;
 				}
 
-				McpBridge.DrawZoneReceived   += OnDrawZoneReceived;
-				McpBridge.DrawReceived       += OnDrawReceived;
-				McpBridge.ClearZonesReceived += OnClearZonesReceived;
+				McpBridge.DrawReceived          += OnDrawReceived;
+				McpBridge.ClearDrawingsReceived += OnClearDrawingsReceived;
 
 				TryRegister();
 				if (!registered)
@@ -77,9 +75,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 			}
 			else if (State == State.Terminated)
 			{
-				McpBridge.DrawZoneReceived   -= OnDrawZoneReceived;
-				McpBridge.DrawReceived       -= OnDrawReceived;
-				McpBridge.ClearZonesReceived -= OnClearZonesReceived;
+				McpBridge.DrawReceived          -= OnDrawReceived;
+				McpBridge.ClearDrawingsReceived -= OnClearDrawingsReceived;
 
 				if (registered && symbolKey != null && McpBridge.Instance != null)
 				{
@@ -113,9 +110,8 @@ namespace NinjaTrader.NinjaScript.Indicators
 				if (pending == null || pending.Count == 0) return;
 				foreach (var s in pending)
 				{
-					if (s == null) continue;
-					if (s.Zone != null)      queue.Enqueue(new RenderCommand { Kind = RenderKind.Zone, Zone = s.Zone });
-					else if (s.Draw != null) queue.Enqueue(new RenderCommand { Kind = RenderKind.Draw, Draw = s.Draw });
+					if (s == null || s.Draw == null) continue;
+					queue.Enqueue(new RenderCommand { Kind = RenderKind.Draw, Draw = s.Draw });
 				}
 				TriggerCustomEvent(_ => DrainQueues(), null);
 				Log("replayed " + pending.Count + " stored draw(s) for " + symbolKey);
@@ -125,14 +121,6 @@ namespace NinjaTrader.NinjaScript.Indicators
 
 		// Bridge fires these on the WS reader thread — queue and marshal onto
 		// the NinjaScript thread via TriggerCustomEvent before touching Draw.
-		private void OnDrawZoneReceived(DrawZoneCommand cmd)
-		{
-			if (cmd == null || cmd.Symbol != symbolKey) return;
-			TryRegister();
-			queue.Enqueue(new RenderCommand { Kind = RenderKind.Zone, Zone = cmd });
-			TriggerCustomEvent(_ => DrainQueues(), null);
-		}
-
 		private void OnDrawReceived(DrawCommand cmd)
 		{
 			if (cmd == null || cmd.Symbol != symbolKey) return;
@@ -141,7 +129,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 			TriggerCustomEvent(_ => DrainQueues(), null);
 		}
 
-		private void OnClearZonesReceived(ClearZonesCommand cmd)
+		private void OnClearDrawingsReceived(ClearDrawingsCommand cmd)
 		{
 			if (cmd == null) return;
 			// Empty/missing symbol means "apply to every chart that has the renderer".
@@ -156,49 +144,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 			DrainQueues();
 		}
 
-		// Render one legacy draw_zone rectangle.
-		private void RenderZone(DrawZoneCommand draw)
-		{
-			try
-			{
-				var tag = TagPrefix + draw.Id;
-
-				DateTime fromTime;
-				if (draw.FromTime.HasValue)
-				{
-					fromTime = draw.FromTime.Value;
-				}
-				else
-				{
-					var startBar = Math.Min(AnchorBarsBack, CurrentBar);
-					fromTime = Time[startBar];
-				}
-
-				var toTime = draw.ToTime.HasValue ? draw.ToTime.Value : Time[0];
-
-				Brush brush;
-				if (draw.Distal < draw.Proximal)      brush = Brushes.LimeGreen;
-				else if (draw.Distal > draw.Proximal) brush = Brushes.OrangeRed;
-				else                                   brush = Brushes.DodgerBlue;
-
-				Draw.Rectangle(
-					this,
-					tag,
-					false,
-					fromTime, draw.Proximal,
-					toTime,   draw.Distal,
-					brush,
-					brush,
-					30);
-				myTags.Add(tag);
-				Log("drew " + tag + " " + draw.Proximal + "/" + draw.Distal
-					+ " " + fromTime.ToString("yyyy-MM-dd HH:mm")
-					+ "→" + toTime.ToString("yyyy-MM-dd HH:mm"));
-			}
-			catch (Exception ex) { Log("draw failed: " + ex.Message); }
-		}
-
-		// Render one generic draw primitive (rectangle|hline|vline|text) + optional label.
+		// Render one draw primitive (rectangle|hline|vline|text|riskreward) + optional label.
 		private void RenderDraw(DrawCommand dc)
 		{
 			try
@@ -208,14 +154,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 				var toTime   = dc.ToTime.HasValue   ? dc.ToTime.Value   : Time[0];
 				var atTime   = dc.AtTime.HasValue   ? dc.AtTime.Value   : Time[0];
 
-				// Default rectangle color preserves the legacy direction heuristic
-				// (demand=green, supply=red, neutral=blue) when no style.color is set.
-				Brush dirBrush;
-				if (dc.Distal < dc.Proximal)      dirBrush = Brushes.LimeGreen;
-				else if (dc.Distal > dc.Proximal) dirBrush = Brushes.OrangeRed;
-				else                               dirBrush = Brushes.DodgerBlue;
-
-				var brush      = BrushFromHex(dc.Color, dc.Kind == "rectangle" ? dirBrush : Brushes.DodgerBlue);
+				var brush       = BrushFromHex(dc.Color, Brushes.DodgerBlue);
 				var areaOpacity = dc.Opacity.HasValue
 					? Math.Max(0, Math.Min(100, (int) Math.Round(dc.Opacity.Value * 100)))
 					: 30;
@@ -223,7 +162,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 				switch (dc.Kind)
 				{
 					case "rectangle":
-						Draw.Rectangle(this, tag, false, fromTime, dc.Proximal, toTime, dc.Distal, brush, brush, areaOpacity);
+						Draw.Rectangle(this, tag, false, fromTime, dc.Top, toTime, dc.Bottom, brush, brush, areaOpacity);
 						break;
 					case "hline":
 						// The 4-arg overload defaults drawOnPricePanel to false, which
@@ -284,21 +223,20 @@ namespace NinjaTrader.NinjaScript.Indicators
 				{
 					var lblTag   = tag + "__lbl";
 					var lblTime  = dc.Kind == "vline" ? atTime : fromTime;
-					var lblPrice = dc.Kind == "rectangle" ? Math.Max(dc.Proximal, dc.Distal)
+					var lblPrice = dc.Kind == "rectangle" ? Math.Max(dc.Top, dc.Bottom)
 						: dc.Kind == "hline" ? dc.Price
 						: dc.Kind == "riskreward" ? dc.Entry : High[0];
-					// Always black, independent of the shape's brush — a label tinted to
-					// match its zone's fill/border color reads as illegible on same-color
-					// candles (e.g. a red SUPPLY label over red candles).
+					// Always black, independent of the shape's brush: a label tinted to
+					// match its shape is illegible over same-color candles.
 					Draw.Text(this, lblTag, dc.Label, BarsAgoFor(lblTime), lblPrice, Brushes.Black);
 					myTags.Add(lblTag);
 				}
 				Log("drew " + dc.Kind + " " + tag);
 			}
-			catch (Exception ex) { Log("draw(generic) failed: " + ex.Message); }
+			catch (Exception ex) { Log("draw failed: " + ex.Message); }
 		}
 
-		private void ApplyClear(ClearZonesCommand clr)
+		private void ApplyClear(ClearDrawingsCommand clr)
 		{
 			try
 			{
@@ -329,7 +267,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 					foreach (var tag in new List<string>(myTags))
 						RemoveDrawObject(tag);
 					myTags.Clear();
-					Log("cleared all zones for " + symbolKey);
+					Log("cleared all drawings for " + symbolKey);
 				}
 			}
 			catch (Exception ex) { Log("clear failed: " + ex.Message); }
@@ -343,7 +281,6 @@ namespace NinjaTrader.NinjaScript.Indicators
 			{
 				switch (cmd.Kind)
 				{
-					case RenderKind.Zone:  RenderZone(cmd.Zone);   break;
 					case RenderKind.Draw:  RenderDraw(cmd.Draw);   break;
 					case RenderKind.Clear: ApplyClear(cmd.Clear);  break;
 				}

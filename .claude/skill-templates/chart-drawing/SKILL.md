@@ -1,6 +1,6 @@
 ---
 name: chart-drawing
-description: Use when drawing on, annotating, refreshing, or clearing the live NinjaTrader chart with the draw / clear_zones tools — levels, ranges, session marks, notes. Covers target-chart confirmation, stable ids, update-in-place redraws, styling, and timezone anchoring. Copy this template to .claude/skills/ and personalize it with your own palette and conventions.
+description: Use when drawing on, annotating, refreshing, or clearing the live NinjaTrader chart with the draw / clear_drawings tools — levels, ranges, session marks, notes. Covers target-chart confirmation, stable ids, update-in-place redraws, styling, and timezone anchoring. Copy this template to .claude/skills/ and personalize it with your own palette and conventions.
 ---
 
 # Drawing on the live chart — agent instructions
@@ -25,7 +25,7 @@ your own method.
 
 - **Use stable, descriptive ids**: `{symbol}_{timeframe}_{what}_{anchorTs}`
   (e.g. `MNQ_60m_range-high_1712001600`). Re-drawing the same id **updates in
-  place**; `clear_zones {ids: [...]}` removes exactly those.
+  place**; `clear_drawings {ids: [...]}` removes exactly those.
 - **Refresh = clear then redraw** with the same ids — commands apply in order,
   so the new set cleanly replaces the old.
 - **Drawings persist**: the AddOn retains draw commands per symbol and replays
@@ -42,8 +42,8 @@ your own method.
 | Caution / obstacle | hline | amber, opacity ~0.2 |
 | Notes | text | short label, anchored at the relevant bar |
 
-The renderer has sensible direction-based defaults when color is omitted, but
-set colors explicitly so your charts stay consistent.
+A shape with no color is drawn blue, so set colors explicitly to keep your
+charts consistent.
 
 ## Timezone and anchoring
 

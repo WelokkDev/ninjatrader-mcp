@@ -28,7 +28,7 @@ import { registerTickTools } from "./tools/prefetch-ticks.js";
 import { prefetchManager } from "./prefetch-instance.js";
 import { tickFetchManager } from "./tick-fetch-instance.js";
 import { registerDraw } from "./tools/draw.js";
-import { registerClearZones } from "./tools/clear-zones.js";
+import { registerClearDrawings } from "./tools/clear-drawings.js";
 import { registerListOpenCharts } from "./tools/list-open-charts.js";
 import { registerNavigateChart } from "./tools/navigate-chart.js";
 import { registerGetDrawings } from "./tools/read-drawings.js";
@@ -171,7 +171,7 @@ export function registerGenericTools(
   );
   unless(TICK_TOOLS, () => registerTickTools(server, session));
   unless(["draw"], () => registerDraw(server, session));
-  unless(["clear_zones"], () => registerClearZones(server, session));
+  unless(["clear_drawings"], () => registerClearDrawings(server, session));
   unless(["list_open_charts"], () => registerListOpenCharts(server));
   unless(["navigate_chart"], () => registerNavigateChart(server));
   unless(["get_drawings"], () => registerGetDrawings(server));

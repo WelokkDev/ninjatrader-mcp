@@ -275,12 +275,12 @@ With `McpBridgeRenderer` attached to a chart, call `draw`:
 }
 ```
 
-The line should appear on the chart. Then `clear_zones` with the same `id` (or no
-`id`, which clears what this conversation drew) removes it.
+The line should appear on the chart. Then `clear_drawings` with `ids: ["smoke-1"]`
+(or no `ids`, which clears what this conversation drew) removes it.
 
 If `draw` reports that NT8 isn't connected, go back to step 5.
 
-Other shapes: `rectangle` (`proximal`, `distal`), `vline` (`ts`), `text` (`ts`,
+Other shapes: `rectangle` (`top`, `bottom`), `vline` (`ts`), `text` (`ts`,
 `price`, `text`). Timestamps are unix **seconds**.
 
 ## 8. Optional — live bar feed
@@ -719,7 +719,7 @@ its `-wal`/`-shm` siblings and integrity-checks the copy), just slower.
 
 ## 15. Next steps
 
-The public tool surface is set up; [README.md](README.md#mcp-tools) lists every
+The public tool surface is set up; [TOOLS.md](TOOLS.md) lists every
 tool. From here:
 
 - **Orders** (default-off): [TRADING.md](TRADING.md).

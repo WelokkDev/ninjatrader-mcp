@@ -38,23 +38,6 @@ export const helloAckMessageSchema = msg("hello_ack", {
 });
 export type HelloAckMessage = z.infer<typeof helloAckMessageSchema>;
 
-/**
- * Legacy zone-rectangle wire message. The `draw_zone` MCP *tool* was removed
- * 2026-07-27 (superseded by the generic `draw` tool), but this message type
- * stays: scan_zones' `draw:true` path and the NT8 AddOn still speak it.
- */
-export const drawZoneFields = {
-  id: z.string().min(1),
-  symbol: z.string().min(1),
-  proximal: z.number(),
-  distal: z.number(),
-  // Unix seconds; omit fromTs for the bars-back anchor, toTs to extend to current bar.
-  fromTs: z.number().int().optional(),
-  toTs: z.number().int().optional(),
-};
-export const drawZoneMessageSchema = msg("draw_zone", drawZoneFields);
-export type DrawZoneMessage = z.infer<typeof drawZoneMessageSchema>;
-
 export const drawStyleSchema = z.object({
   color: z.string().optional(), // "#rrggbb"
   opacity: z.number().min(0).max(1).optional(), // 0..1 fill opacity (rectangles)
@@ -62,12 +45,14 @@ export const drawStyleSchema = z.object({
 });
 export type DrawStyle = z.infer<typeof drawStyleSchema>;
 
-/** Chart primitives; timestamps are unix seconds (draw_zone ET convention). */
+/** Chart primitives; timestamps are unix seconds. */
 export const drawShapeSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("rectangle"),
-    proximal: z.number(),
-    distal: z.number(),
+    // The two price edges, in either order.
+    top: z.number(),
+    bottom: z.number(),
+    // Omit fromTs for the bars-back anchor, toTs to extend to the current bar.
     fromTs: z.number().int().optional(),
     toTs: z.number().int().optional(),
   }),
@@ -129,13 +114,13 @@ export const drawMessageSchema = msg("draw", {
 });
 export type DrawMessage = z.infer<typeof drawMessageSchema>;
 
-export const clearZonesMessageSchema = msg("clear_zones", {
+export const clearDrawingsMessageSchema = msg("clear_drawings", {
   // Omit symbol to clear every renderer-attached chart.
   symbol: z.string().optional(),
   id: z.string().optional(), // legacy single-id form; prefer `ids`
   ids: z.array(z.string()).optional(),
 });
-export type ClearZonesMessage = z.infer<typeof clearZonesMessageSchema>;
+export type ClearDrawingsMessage = z.infer<typeof clearDrawingsMessageSchema>;
 
 export const requestCandlesMessageSchema = reqMsg("request_candles", {
   symbol: z.string(),
@@ -1022,9 +1007,8 @@ export const INBOUND_SCHEMAS = {
 
 export const OUTBOUND_SCHEMAS = {
   hello_ack: helloAckMessageSchema,
-  draw_zone: drawZoneMessageSchema,
   draw: drawMessageSchema,
-  clear_zones: clearZonesMessageSchema,
+  clear_drawings: clearDrawingsMessageSchema,
   request_candles: requestCandlesMessageSchema,
   request_session_calendar: requestSessionCalendarMessageSchema,
   resolve_instrument: resolveInstrumentMessageSchema,

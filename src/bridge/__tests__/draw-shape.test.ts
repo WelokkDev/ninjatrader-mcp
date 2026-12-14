@@ -62,7 +62,7 @@ describe("drawShapeSchema riskreward", () => {
 // Adding a refined member to the union must not disturb the plain ones.
 describe("drawShapeSchema existing kinds", () => {
   it("still parses rectangle, hline, vline and text", () => {
-    expect(drawShapeSchema.safeParse({ kind: "rectangle", proximal: 1, distal: 2 }).success).toBe(true);
+    expect(drawShapeSchema.safeParse({ kind: "rectangle", top: 2, bottom: 1 }).success).toBe(true);
     expect(drawShapeSchema.safeParse({ kind: "hline", price: 1 }).success).toBe(true);
     expect(drawShapeSchema.safeParse({ kind: "vline", ts: 1 }).success).toBe(true);
     expect(drawShapeSchema.safeParse({ kind: "text", ts: 1, price: 2, text: "x" }).success).toBe(true);

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import { createClearZonesHandler } from "../clear-zones.js";
+import { createClearDrawingsHandler } from "../clear-drawings.js";
 import { createDrawHandler } from "../draw.js";
 import { drawingCount } from "../session.js";
+import { DRAW_V2_CAP } from "../../bridge/caps.js";
 import type { OutboundMessage } from "../../bridge/protocol.js";
 
 function harness(drawn = new Map<string, Set<string>>()) {
@@ -10,15 +11,16 @@ function harness(drawn = new Map<string, Set<string>>()) {
     sent.push(m);
     return true;
   });
-  const clear = createClearZonesHandler({ isConnected: () => true, send, drawn });
-  const draw = createDrawHandler({ isConnected: () => true, send, knownInstruments: () => ["NQ"], drawn });
+  const getAddonCaps = () => [DRAW_V2_CAP];
+  const clear = createClearDrawingsHandler({ isConnected: () => true, send, getAddonCaps, drawn });
+  const draw = createDrawHandler({ isConnected: () => true, send, getAddonCaps, knownInstruments: () => ["NQ"], drawn });
   return { sent, clear, draw, drawn };
 }
 
 const parse = (r: { content: Array<{ text: string }> }) => JSON.parse(r.content[0].text);
-const rect = { kind: "rectangle" as const, proximal: 10, distal: 9 };
+const rect = { kind: "rectangle" as const, top: 10, bottom: 9 };
 
-describe("clear_zones scope", () => {
+describe("clear_drawings scope", () => {
   it("with no ids clears only what this caller drew, then forgets them", async () => {
     const h = harness();
     await h.draw({ id: "a", symbol: "NQ", shape: rect });
@@ -27,7 +29,7 @@ describe("clear_zones scope", () => {
 
     const out = parse(await h.clear({}));
     expect(out).toMatchObject({ dispatched: true, scope: "own", ids: ["a", "b"] });
-    expect(h.sent.at(-1)).toMatchObject({ type: "clear_zones", ids: ["a", "b"] });
+    expect(h.sent.at(-1)).toMatchObject({ type: "clear_drawings", ids: ["a", "b"] });
     expect(h.drawn.size).toBe(0);
   });
 
@@ -54,7 +56,7 @@ describe("clear_zones scope", () => {
     await h.draw({ id: "a", symbol: "NQ", shape: rect });
     const out = parse(await h.clear({ all: true }));
     expect(out.scope).toBe("all");
-    expect(h.sent.at(-1)).toEqual({ v: 1, type: "clear_zones" });
+    expect(h.sent.at(-1)).toEqual({ v: 1, type: "clear_drawings" });
     expect(h.drawn.size).toBe(0);
   });
 

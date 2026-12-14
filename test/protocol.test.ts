@@ -173,27 +173,24 @@ describe("parseMessage", () => {
 });
 
 describe("encode", () => {
-  it("round-trips a draw_zone with optional timestamps", () => {
+  it("round-trips a rectangle draw with optional timestamps", () => {
     const json = encode({
       v: 1,
-      type: "draw_zone",
+      type: "draw",
       id: "z1",
       symbol: "NQ",
-      proximal: 20100,
-      distal: 20050,
-      fromTs: 1700000000,
-      toTs: 1700100000,
+      shape: { kind: "rectangle", top: 20100, bottom: 20050, fromTs: 1700000000, toTs: 1700100000 },
     });
     const obj = JSON.parse(json);
-    expect(obj.fromTs).toBe(1700000000);
-    expect(obj.toTs).toBe(1700100000);
+    expect(obj.shape.fromTs).toBe(1700000000);
+    expect(obj.shape.toTs).toBe(1700100000);
     expect(obj.id).toBe("z1");
   });
 
-  it("round-trips a clear_zones with ids array", () => {
+  it("round-trips a clear_drawings with ids array", () => {
     const json = encode({
       v: 1,
-      type: "clear_zones",
+      type: "clear_drawings",
       symbol: "NQ",
       ids: ["a", "b", "c"],
     });

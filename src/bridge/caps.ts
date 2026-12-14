@@ -13,6 +13,9 @@ export const BARS_REBUILT_CAP = "subscribe_bars.v2";
 /** Advertised once resolve_instrument_result carries NT8's definition of the root (`master`). */
 export const INSTRUMENT_MASTER_CAP = "resolve_instrument.master";
 
+/** Advertised once the AddOn reads a rectangle's edges as top/bottom and clears as clear_drawings. */
+export const DRAW_V2_CAP = "draw.v2";
+
 export const RECOMPILE =
   "recompile: copy every ninja-addon/addons/mcp-bridge*.cs into NT8 and press F5 in the NinjaScript Editor";
 
@@ -45,6 +48,16 @@ export function staleZoneError(
   return (
     `NT8's time zone is "${timeZone}" but the connected AddOn converts bar times as US Eastern, ` +
     `so every bar it sends is stamped wrong — ${RECOMPILE}`
+  );
+}
+
+/** Non-null when the connected AddOn would draw a rectangle at price 0 and ignore clear_drawings. */
+export function staleDrawError(caps: AddonCaps): string | null {
+  if (caps === undefined) return "the AddOn has connected but not sent its hello yet — try again in a moment";
+  if (caps?.includes(DRAW_V2_CAP)) return null;
+  return (
+    "the connected AddOn predates the current drawing messages — copy every ninja-addon/addons/mcp-bridge*.cs " +
+    "and ninja-addon/indicators/mcp-renderer.cs into NT8 and press F5 in the NinjaScript Editor"
   );
 }
 

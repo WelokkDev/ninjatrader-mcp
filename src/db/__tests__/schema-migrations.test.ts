@@ -377,7 +377,7 @@ describe("bars per contract", () => {
     // Die on the first statement batch that follows the migration transaction.
     const realExec = db.exec.bind(db);
     (db as unknown as { exec: (sql: string) => unknown }).exec = (sql: string) => {
-      if (sql.includes("CREATE TABLE IF NOT EXISTS draw_commands")) {
+      if (sql.includes("CREATE TABLE IF NOT EXISTS session_calendar")) {
         throw new Error("simulated crash after the migration");
       }
       return realExec(sql);

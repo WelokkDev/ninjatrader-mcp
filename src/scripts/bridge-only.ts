@@ -15,8 +15,8 @@ function printHelp(): void {
     [
       "",
       "commands:",
-      "  draw <symbol> <proximal> <distal> [id]   send a draw_zone",
-      "  clear <symbol> [id]                       send a clear_zones (no id = clear all)",
+      "  draw <symbol> <top> <bottom> [id]         send a rectangle draw",
+      "  clear <symbol> [id]                       send a clear_drawings (no id = clear all)",
       "  status                                     print connection status",
       "  help                                       show this",
       "  quit                                       shut down",
@@ -43,20 +43,20 @@ function handleLine(line: string): boolean {
   }
 
   if (cmd === "draw") {
-    const [, symbol, proxStr, distStr, maybeId] = parts;
-    if (!symbol || !proxStr || !distStr) {
-      console.error("usage: draw <symbol> <proximal> <distal> [id]");
+    const [, symbol, topStr, bottomStr, maybeId] = parts;
+    if (!symbol || !topStr || !bottomStr) {
+      console.error("usage: draw <symbol> <top> <bottom> [id]");
       return true;
     }
-    const proximal = parseFloat(proxStr);
-    const distal = parseFloat(distStr);
-    if (isNaN(proximal) || isNaN(distal)) {
-      console.error("proximal and distal must be numbers");
+    const top = parseFloat(topStr);
+    const bottom = parseFloat(bottomStr);
+    if (isNaN(top) || isNaN(bottom)) {
+      console.error("top and bottom must be numbers");
       return true;
     }
     const id = maybeId ?? randomUUID();
-    const ok = send({ v: 1, type: "draw_zone", id, symbol, proximal, distal });
-    console.error(ok ? `[stdin] sent draw_zone id=${id}` : "[stdin] no client connected");
+    const ok = send({ v: 1, type: "draw", id, symbol, shape: { kind: "rectangle", top, bottom } });
+    console.error(ok ? `[stdin] sent draw id=${id}` : "[stdin] no client connected");
     return true;
   }
 
@@ -66,8 +66,8 @@ function handleLine(line: string): boolean {
       console.error("usage: clear <symbol> [id]");
       return true;
     }
-    const ok = send({ v: 1, type: "clear_zones", symbol, ...(maybeId ? { id: maybeId } : {}) });
-    console.error(ok ? `[stdin] sent clear_zones${maybeId ? ` id=${maybeId}` : " (all)"}` : "[stdin] no client connected");
+    const ok = send({ v: 1, type: "clear_drawings", symbol, ...(maybeId ? { id: maybeId } : {}) });
+    console.error(ok ? `[stdin] sent clear_drawings${maybeId ? ` id=${maybeId}` : " (all)"}` : "[stdin] no client connected");
     return true;
   }
 

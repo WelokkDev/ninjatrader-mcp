@@ -6,7 +6,7 @@ import type { AddonCaps } from "./caps.js";
 import type { InboundMessage, OutboundMessage } from "./protocol.js";
 
 export { BridgeRequestError, type BridgeErrorKind, type SentRequest } from "./connection.js";
-export { capsError, PRE_CAPS_ADDON_CAPS, type AddonCaps } from "./caps.js";
+export { capsError, staleDrawError, PRE_CAPS_ADDON_CAPS, type AddonCaps } from "./caps.js";
 
 let server: BridgeServer | null = null;
 const connections = new ConnectionManager();

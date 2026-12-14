@@ -3,9 +3,11 @@ import type { WebSocket } from "ws";
 import {
   BARS_REBUILT_CAP,
   capsError,
+  DRAW_V2_CAP,
   NT8_ZONE_CAP,
   PRE_CAPS_ADDON_CAPS,
   silentRebuildWarning,
+  staleDrawError,
   staleZoneError,
 } from "../caps.js";
 import { BridgeRequestError, ConnectionManager } from "../connection.js";
@@ -31,6 +33,24 @@ describe("capsError", () => {
     const msg = capsError("flatten", undefined);
     expect(msg).toContain("again in a moment");
     expect(msg).not.toContain("recompile");
+  });
+});
+
+describe("staleDrawError", () => {
+  it("passes an AddOn that advertises draw.v2", () => {
+    expect(staleDrawError([DRAW_V2_CAP])).toBeNull();
+  });
+
+  it("names both folders to copy for one that does not, caps or no caps", () => {
+    for (const caps of [["place_order"], null]) {
+      const msg = staleDrawError(caps);
+      expect(msg).toContain("mcp-bridge*.cs");
+      expect(msg).toContain("mcp-renderer.cs");
+    }
+  });
+
+  it("asks for a retry before the hello arrives", () => {
+    expect(staleDrawError(undefined)).toContain("again in a moment");
   });
 });
 

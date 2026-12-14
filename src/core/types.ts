@@ -12,8 +12,7 @@ export interface Candle {
   // Set true on the most-recent aggregated bar when its session-day's
   // expected end is in the future — i.e., more underlying bars may still
   // arrive that extend or supersede this bucket. Consumers that ignore
-  // the field see no behavior change. Zone detection should skip
-  // partial bars (follow-up — not enforced today).
+  // the field see no behavior change.
   partial?: boolean;
 }
 
@@ -31,15 +30,3 @@ export type SubMinuteTimeframe = Extract<LiveTimeframe, "1s" | "5s" | "15s">;
 // Everything bucketed from 15m by the aggregation chain.
 export type DerivedTimeframe = Exclude<Timeframe, RawTimeframe>;
 
-export type ZoneType = "supply" | "demand";
-
-export interface DrawCommand {
-  id: string;
-  action: "draw" | "clear";
-  symbol: string;
-  proximal?: number;
-  distal?: number;
-  timeframe?: Timeframe;
-  zone_type?: ZoneType;
-  status: "pending" | "drawn" | "cleared";
-}

@@ -1,7 +1,7 @@
 {
   "name": "ninjatrader-mcp",
   "version": "0.1.0",
-  "description": "MCP server bridging Claude Code to NinjaTrader for futures zone detection and trade journaling",
+  "description": "Local MCP server that gives Claude access to NinjaTrader 8: futures candles, live bars and positions, chart drawing, trade import and gated order placement",
   "type": "module",
   "bin": {
     "ninjatrader-mcp": "./build/index.js"

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BARS_REBUILT_CAP, INSTRUMENT_MASTER_CAP, NT8_ZONE_CAP } from "../../src/bridge/caps.js";
+import { BARS_REBUILT_CAP, DRAW_V2_CAP, INSTRUMENT_MASTER_CAP, NT8_ZONE_CAP } from "../../src/bridge/caps.js";
 import {
   BARS_REBUILT_REASONS,
   INBOUND_SCHEMAS,
@@ -263,7 +263,7 @@ describe("constants", () => {
     expect(sorted(keys)).toEqual(sorted(Object.keys(instrumentMasterSchema.shape)));
   });
 
-  it.each(["connect_feed", NT8_ZONE_CAP, BARS_REBUILT_CAP, INSTRUMENT_MASTER_CAP])("the AddOn advertises %s in its caps", (cap) => {
+  it.each(["connect_feed", NT8_ZONE_CAP, BARS_REBUILT_CAP, INSTRUMENT_MASTER_CAP, DRAW_V2_CAP])("the AddOn advertises %s in its caps", (cap) => {
     const m = /WriteCaps\s*=\s*new\[\]\s*\{([^}]*)\}/.exec(cs.src);
     expect(m, "WriteCaps initializer not found").not.toBeNull();
     expect([...m![1].matchAll(/"([\w.]+)"/g)].map((c) => c[1])).toContain(cap);

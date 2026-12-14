@@ -20,18 +20,7 @@ using NinjaTrader.NinjaScript;
 // all into AddOns\ together: a stale part still compiles.
 namespace NinjaTrader.NinjaScript.AddOns
 {
-	public class DrawZoneCommand
-	{
-		public string    Id;
-		public string    Symbol;
-		public double    Proximal;
-		public double    Distal;
-		// Already in NT8's zone, DateTimeKind.Unspecified. Null = renderer's bar-anchor fallback.
-		public DateTime? FromTime;
-		public DateTime? ToTime;
-	}
-
-	public class ClearZonesCommand
+	public class ClearDrawingsCommand
 	{
 		public string       Symbol; // null/empty = every chart
 		public string       Id;
@@ -43,10 +32,11 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public string    Id;
 		public string    Symbol;
 		public string    Kind;      // "rectangle" | "hline" | "vline" | "text" | "riskreward"
-		public double    Proximal;  // rectangle
-		public double    Distal;    // rectangle
+		public double    Top;       // rectangle
+		public double    Bottom;    // rectangle
 		public double    Price;     // hline / text y
 		public string    Text;      // text
+		// Times are already in NT8's zone, DateTimeKind.Unspecified.
 		public DateTime? FromTime;  // rectangle / hline / riskreward entry x (null => bar anchor)
 		public DateTime? ToTime;    // rectangle / hline / riskreward end x   (null => current bar)
 		public DateTime? AtTime;    // vline / text x
@@ -61,12 +51,10 @@ namespace NinjaTrader.NinjaScript.AddOns
 		public double    Ratio;
 	}
 
-	// Exactly one of Zone (legacy draw_zone) and Draw (generic draw) is non-null.
 	public class StoredDraw
 	{
-		public string          Id;
-		public DrawZoneCommand Zone;
-		public DrawCommand     Draw;
+		public string      Id;
+		public DrawCommand Draw;
 	}
 
 	public class ClientResponse
@@ -87,9 +75,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 		public  static McpBridge Instance { get; private set; }
 
-		public  static event Action<DrawZoneCommand>  DrawZoneReceived;
-		public  static event Action<DrawCommand>      DrawReceived;
-		public  static event Action<ClearZonesCommand> ClearZonesReceived;
+		public  static event Action<DrawCommand>          DrawReceived;
+		public  static event Action<ClearDrawingsCommand> ClearDrawingsReceived;
 		// Every subscriber sees every response: filter on Id (SendClientRequest's return) or Kind.
 		public  static event Action<ClientResponse>   ClientResponseReceived;
 
@@ -462,7 +449,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 		{
 			"place_order", "place_oco", "cancel_order", "cancel_all", "flatten", "change_order",
 			"set_indicator_params", "request_ticks.v2", "connect_feed", "times.nt8_zone",
-			"subscribe_bars.v2", "resolve_instrument.master",
+			"subscribe_bars.v2", "resolve_instrument.master", "draw.v2",
 		};
 
 		private async Task SendHelloAsync(ClientWebSocket ws, CancellationToken ct)
@@ -675,43 +662,6 @@ namespace NinjaTrader.NinjaScript.AddOns
 					SetServerConnected(true);
 					break;
 
-				case "draw_zone":
-				{
-					var fromTs = GetLong(obj, "fromTs");
-					var toTs   = GetLong(obj, "toTs");
-					DateTime? fromTime = null;
-					DateTime? toTime   = null;
-					try
-					{
-						if (fromTs.HasValue) fromTime = UnixSecondsToNtTime(fromTs.Value);
-						if (toTs.HasValue)   toTime   = UnixSecondsToNtTime(toTs.Value);
-					}
-					catch (Exception ex)
-					{
-						Log("draw_zone bad timestamp: " + ex.Message + " — falling back to bar anchor");
-						fromTime = null;
-						toTime   = null;
-					}
-
-					var cmd = new DrawZoneCommand
-					{
-						Id       = GetString(obj, "id"),
-						Symbol   = GetString(obj, "symbol"),
-						Proximal = GetDouble(obj, "proximal"),
-						Distal   = GetDouble(obj, "distal"),
-						FromTime = fromTime,
-						ToTime   = toTime,
-					};
-					Log("draw_zone " + cmd.Symbol + " id=" + cmd.Id
-						+ " p=" + cmd.Proximal + " d=" + cmd.Distal
-						+ " from=" + (fromTime.HasValue ? fromTime.Value.ToString("yyyy-MM-dd HH:mm") : "<bar-anchor>")
-						+ " to="   + (toTime.HasValue   ? toTime.Value.ToString("yyyy-MM-dd HH:mm")   : "<current-bar>"));
-					StoreUpsert(cmd.Symbol, new StoredDraw { Id = cmd.Id, Zone = cmd });
-					var handler = DrawZoneReceived;
-					if (handler != null) handler(cmd);
-					break;
-				}
-
 				case "draw":
 				{
 					var shape = GetDict(obj, "shape");
@@ -736,8 +686,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 						Id       = GetString(obj, "id"),
 						Symbol   = GetString(obj, "symbol"),
 						Kind     = kind,
-						Proximal = GetDouble(shape, "proximal"),
-						Distal   = GetDouble(shape, "distal"),
+						Top      = GetDouble(shape, "top"),
+						Bottom   = GetDouble(shape, "bottom"),
 						Price    = GetDouble(shape, "price"),
 						Text     = GetString(shape, "text"),
 						FromTime = fromTime,
@@ -766,9 +716,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 					break;
 				}
 
-				case "clear_zones":
+				case "clear_drawings":
 				{
-					var cmd = new ClearZonesCommand
+					var cmd = new ClearDrawingsCommand
 					{
 						Symbol = GetString(obj, "symbol"),
 						Id     = GetString(obj, "id"),
@@ -779,9 +729,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 					if (cmd.Ids != null && cmd.Ids.Count > 0) idDesc = " ids=[" + string.Join(",", cmd.Ids.ToArray()) + "]";
 					else if (!string.IsNullOrEmpty(cmd.Id))   idDesc = " id=" + cmd.Id;
 					else                                       idDesc = " (all)";
-					Log("clear_zones " + symbolDesc + idDesc);
+					Log("clear_drawings " + symbolDesc + idDesc);
 					StoreClear(cmd.Symbol, cmd.Id, cmd.Ids);
-					var handler = ClearZonesReceived;
+					var handler = ClearDrawingsReceived;
 					if (handler != null) handler(cmd);
 					break;
 				}

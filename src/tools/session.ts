@@ -4,7 +4,7 @@ export interface SessionContext {
   id: string;
   source: string;
   connectedAtMs: number;
-  /** symbol → drawing ids; clear_zones' default scope. */
+  /** symbol → drawing ids; clear_drawings' default scope. */
   drawn: Map<string, Set<string>>;
 }
 
